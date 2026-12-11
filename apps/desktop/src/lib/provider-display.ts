@@ -198,6 +198,17 @@ export function quotaInfo(account?: ProviderAccountInfo | null): {
 } {
   const window = primaryQuotaWindow(account?.quotaWindows);
   const percent = window?.remainingPercent ?? account?.quotaPercent ?? null;
+  // 88API's wallet and key limit are separate balances. The window describes
+  // only the key; replacing this label with the window would hide the wallet.
+  if (account?.subscriptionType === "88API" && account.quotaLabel) {
+    return {
+      label: account.quotaLabel,
+      percent,
+      percentLabel: percent === null ? "CNY" : `Key 剩余 ${formatPercent(percent)}`,
+      resetAt: null,
+      tone: quotaTone(percent),
+    };
+  }
   const usage = formatApiUsage(account?.usageAvailable, account?.usageTotal, account?.usageUsed, account?.quotaLabel);
   const label = window ? `${window.label} 剩余额度` : account?.quotaLabel || usage || "额度待刷新";
   return {

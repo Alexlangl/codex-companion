@@ -38,6 +38,27 @@ pub fn list_sessions_cached(
     limit: usize,
     rebuild: bool,
 ) -> Result<SessionPage> {
+    list_sessions_filtered(
+        codex_dir, cache_dir, query, limit, rebuild, false, "all", None,
+    )
+}
+
+pub fn list_sessions_filtered(
+    codex_dir: PathBuf,
+    cache_dir: PathBuf,
+    query: Option<&str>,
+    limit: usize,
+    rebuild: bool,
+    full_text: bool,
+    archive: &str,
+    request_id: Option<&str>,
+) -> Result<SessionPage> {
+    if !matches!(archive, "all" | "active" | "archived") {
+        return Err(CompanionError::InvalidConfig("归档筛选无效".into()));
+    }
+    let token = request_id
+        .map(crate::session_content::search_token)
+        .transpose()?;
     let lock = SESSION_INDEX_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock
         .lock()
@@ -54,6 +75,12 @@ pub fn list_sessions_cached(
     let mut from_cache = !rebuild;
 
     for path in files {
+        if token
+            .as_ref()
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(CompanionError::InvalidConfig("搜索已取消".into()));
+        }
         let Some(signature) = file_signature(&path) else {
             continue;
         };
@@ -89,8 +116,31 @@ pub fn list_sessions_cached(
     write_cache(&cache_path, &cache)?;
     summaries.sort_by_key(|summary| Reverse(summary.modified_at));
     let normalized_query = query.unwrap_or_default().trim().to_lowercase();
+    let full_text_paths = if full_text && !normalized_query.is_empty() {
+        let never_cancel = std::sync::atomic::AtomicBool::new(false);
+        Some(crate::session_content::search(
+            &codex_dir,
+            &cache_dir,
+            &summaries.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+            &normalized_query,
+            token.as_deref().unwrap_or(&never_cancel),
+            rebuild,
+        )?)
+    } else {
+        None
+    };
     if !normalized_query.is_empty() {
-        summaries.retain(|session| session_matches(session, &normalized_query));
+        summaries.retain(|session| {
+            session_matches(session, &normalized_query)
+                || full_text_paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.contains(&session.path))
+        });
+    }
+    if archive != "all" {
+        summaries.retain(|s| {
+            s.path.starts_with(codex_dir.join("archived_sessions")) == (archive == "archived")
+        });
     }
     let total = summaries.len();
     summaries.truncate(limit.clamp(1, 200));

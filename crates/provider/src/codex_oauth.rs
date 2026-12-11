@@ -149,7 +149,7 @@ pub async fn ensure_codex_auth_snapshot_with_status(
 pub async fn ensure_codex_auth_snapshot_with_status_detailed(
     provider: &ProviderConfig,
 ) -> std::result::Result<(CodexAuthSnapshot, bool), CodexOAuthError> {
-    refresh_codex_auth_snapshot_detailed(provider, None).await
+    refresh_codex_auth_snapshot_detailed(provider, None, None).await
 }
 
 /// Refreshes the official OAuth credentials after the upstream rejected the
@@ -170,7 +170,37 @@ pub async fn refresh_codex_auth_snapshot_after_unauthorized_detailed(
     failed_access_token: &str,
 ) -> std::result::Result<CodexAuthSnapshot, CodexOAuthError> {
     Ok(
-        refresh_codex_auth_snapshot_detailed(provider, Some(failed_access_token))
+        refresh_codex_auth_snapshot_detailed(provider, Some(failed_access_token), None)
+            .await?
+            .0,
+    )
+}
+
+pub async fn ensure_codex_auth_snapshot_detailed_with_client(
+    provider: &ProviderConfig,
+    client: &reqwest::Client,
+) -> std::result::Result<CodexAuthSnapshot, CodexOAuthError> {
+    Ok(
+        refresh_codex_auth_snapshot_detailed(provider, None, Some(client))
+            .await?
+            .0,
+    )
+}
+
+pub async fn ensure_codex_auth_snapshot_with_status_detailed_with_client(
+    provider: &ProviderConfig,
+    client: &reqwest::Client,
+) -> std::result::Result<(CodexAuthSnapshot, bool), CodexOAuthError> {
+    refresh_codex_auth_snapshot_detailed(provider, None, Some(client)).await
+}
+
+pub async fn refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client(
+    provider: &ProviderConfig,
+    failed_access_token: &str,
+    client: &reqwest::Client,
+) -> std::result::Result<CodexAuthSnapshot, CodexOAuthError> {
+    Ok(
+        refresh_codex_auth_snapshot_detailed(provider, Some(failed_access_token), Some(client))
             .await?
             .0,
     )
@@ -179,6 +209,7 @@ pub async fn refresh_codex_auth_snapshot_after_unauthorized_detailed(
 async fn refresh_codex_auth_snapshot_detailed(
     provider: &ProviderConfig,
     failed_access_token: Option<&str>,
+    client: Option<&reqwest::Client>,
 ) -> std::result::Result<(CodexAuthSnapshot, bool), CodexOAuthError> {
     let auth_file = read_codex_auth_file(provider).map_err(CodexOAuthError::auth)?;
     let initial_access_token = auth_file.snapshot().access_token;
@@ -268,7 +299,7 @@ async fn refresh_codex_auth_snapshot_detailed(
         return Err(CodexOAuthError::new(HealthFailureKind::RequestRejected, None,
             "token_authority_deferred: 官方客户端正在使用此账号或无法确认其所有权，暂停轮换 refresh_token，等待客户端更新凭据"));
     }
-    let refreshed = refresh_tokens(refresh_token).await?;
+    let refreshed = refresh_tokens_using_client(refresh_token, TOKEN_ENDPOINT, client).await?;
     let latest = read_codex_auth_file(provider).map_err(CodexOAuthError::auth)?;
     let latest_raw = latest.snapshot();
     if latest_raw.access_token != raw.access_token || latest_raw.refresh_token != raw.refresh_token
@@ -300,23 +331,33 @@ fn publish_authority(path: &Path, value: &serde_json::Value) -> Result<()> {
     crate::write_private_auth_file(path, &text)
 }
 
-async fn refresh_tokens(
-    refresh_token: &str,
-) -> std::result::Result<TokenRefreshResponse, CodexOAuthError> {
-    refresh_tokens_at(refresh_token, TOKEN_ENDPOINT).await
-}
-
+#[cfg(test)]
 async fn refresh_tokens_at(
     refresh_token: &str,
     token_endpoint: &str,
 ) -> std::result::Result<TokenRefreshResponse, CodexOAuthError> {
-    let client = http_client_builder()
-        .timeout(TOKEN_REFRESH_TIMEOUT)
-        .connect_timeout(TOKEN_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|source| {
-            CodexOAuthError::upstream(format!("创建 Codex OAuth 客户端失败: {source}"))
-        })?;
+    refresh_tokens_using_client(refresh_token, token_endpoint, None).await
+}
+
+async fn refresh_tokens_using_client(
+    refresh_token: &str,
+    token_endpoint: &str,
+    client: Option<&reqwest::Client>,
+) -> std::result::Result<TokenRefreshResponse, CodexOAuthError> {
+    let default_client;
+    let client = match client {
+        Some(client) => client,
+        None => {
+            default_client = http_client_builder()
+                .timeout(TOKEN_REFRESH_TIMEOUT)
+                .connect_timeout(TOKEN_CONNECT_TIMEOUT)
+                .build()
+                .map_err(|source| {
+                    CodexOAuthError::upstream(format!("创建 Codex OAuth 客户端失败: {source}"))
+                })?;
+            &default_client
+        }
+    };
     let params = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -324,6 +365,7 @@ async fn refresh_tokens_at(
     ];
     let response = client
         .post(token_endpoint)
+        .timeout(TOKEN_REFRESH_TIMEOUT)
         .header("originator", "Codex Desktop")
         .header(
             "User-Agent",
@@ -1309,6 +1351,50 @@ mod tests {
 
         assert_eq!(value["tokens"]["expires_at"].as_i64(), Some(future));
         assert_eq!(value["expires_at"].as_i64(), Some(future));
+    }
+
+    #[tokio::test]
+    async fn token_renewal_uses_the_selected_account_proxy_client() {
+        use axum::{routing::any, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(any(|| async {
+                    r#"{"access_token":"through-account-proxy","expires_in":3600}"#
+                })),
+            )
+            .await
+            .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let store = codex_companion_core::ConfigStore::new(root.path().join("config.json"));
+        let mut preferences =
+            codex_companion_core::runtime_preferences::RuntimePreferences::default();
+        preferences.account_proxies.insert(
+            "oauth".into(),
+            codex_companion_core::runtime_preferences::AccountProxy::Url {
+                url: format!("http://{address}"),
+                bypass: vec![],
+            },
+        );
+        codex_companion_core::runtime_preferences::save(&store, &preferences).unwrap();
+        let client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+            &store, "oauth",
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let token = refresh_tokens_using_client(
+            "synthetic-refresh",
+            "http://not-resolvable.invalid/oauth/token",
+            Some(&client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.access_token, "through-account-proxy");
+        server.abort();
     }
 
     #[tokio::test]

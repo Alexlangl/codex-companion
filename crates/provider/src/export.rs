@@ -63,6 +63,13 @@ fn export_api_key_provider(provider: &ProviderConfig) -> Result<Value> {
         Value::String(provider.name.clone()),
     );
     insert_optional(&mut item, "websocket_url", provider.websocket_url.clone());
+    if codex_companion_core::provider_uses_azure_api_key(provider) {
+        item.insert("azure_api_key".into(), Value::Bool(true));
+        if let Some((model, deployment)) = provider.model_map.iter().next() {
+            item.insert("model".into(), Value::String(model.clone()));
+            item.insert("azure_deployment".into(), Value::String(deployment.clone()));
+        }
+    }
     Ok(Value::Array(vec![Value::Object(item)]))
 }
 

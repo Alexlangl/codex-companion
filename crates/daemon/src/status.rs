@@ -62,7 +62,11 @@ impl CompanionDaemon {
     ) -> Result<codex_companion_core::CodexInstallStatus> {
         let config = self.store.load()?;
         let selected = selected_providers(&config);
-        let models = relay_model_slugs_with_discovery(&selected, &config.relay.account_protection);
+        let models = relay_model_slugs_with_discovery(
+            &self.store,
+            &selected,
+            &config.relay.account_protection,
+        );
         let official_auth_provider = relay_official_auth_provider(&config, &selected);
         Ok(install_companion_provider_for_relay(
             codex_dir,
@@ -79,7 +83,32 @@ impl CompanionDaemon {
         &self,
         codex_dir: Option<PathBuf>,
     ) -> Result<codex_companion_core::CodexInstallStatus> {
-        uninstall_companion_provider(codex_dir)
+        let codex_dir = codex_dir.unwrap_or(default_codex_dir()?);
+        let rollback = codex_companion_state::CodexInstallSnapshot::capture(&codex_dir)?;
+        let preferences =
+            codex_companion_state::apply_codex_settings(&self.store, &codex_dir, None)?;
+        match uninstall_companion_provider(Some(codex_dir)) {
+            Ok(mut status) => {
+                if !preferences.warnings.is_empty() {
+                    status.message =
+                        format!("{}；{}", status.message, preferences.warnings.join("；"));
+                }
+                if preferences.restart_required {
+                    status
+                        .message
+                        .push_str("；已撤回受管模型和子代理设置，重新打开 Codex 会话后生效");
+                }
+                Ok(status)
+            }
+            Err(error) => {
+                if let Err(rollback_error) = rollback.restore() {
+                    return Err(codex_companion_core::CompanionError::InvalidConfig(
+                        format!("退出受管模式失败：{error}；回滚失败：{rollback_error}"),
+                    ));
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn doctor(
@@ -135,6 +164,50 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
+
+    #[test]
+    fn uninstall_withdraws_managed_agents_without_adopting_unrelated_user_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(temp.path().join("app/config.json"));
+        let codex = temp.path().join("codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("config.toml"),"model = 'gpt-5.6-sol'\n[agents.user]\ndescription = 'mine'\nconfig_file = 'user.toml'\n").unwrap();
+        let daemon = CompanionDaemon::new(store.clone());
+        daemon.install(Some(codex.clone())).unwrap();
+        store.update(|config|{let provider:ProviderConfig=serde_json::from_value(serde_json::json!({"id":"official","name":"Official","kind":"official_codex","baseUrl":"https://chatgpt.com/backend-api/codex","modelMap":{},"priority":1,"enabled":true})).unwrap();config.providers.insert("official".into(),provider);Ok(())}).unwrap();
+        fs::write(codex.join("models_cache.json"),serde_json::json!({"models":[{"slug":"gpt-6.2-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}).to_string()).unwrap();
+        let settings = codex_companion_core::CodexSettingsDocument {
+            agents: codex_companion_core::ManagedAgentPreferences {
+                enabled: true,
+                roles: BTreeMap::from([(
+                    "reviewer".into(),
+                    codex_companion_core::ManagedAgentRole {
+                        model: "gpt-6.2-sol".into(),
+                        reasoning_effort: Some("high".into()),
+                        description: "Review".into(),
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        codex_companion_state::save_codex_settings(&store, 0, settings).unwrap();
+        let mut doc: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        doc["user_note"] = toml_edit::value("keep");
+        fs::write(codex.join("config.toml"), doc.to_string()).unwrap();
+        codex_companion_state::apply_codex_settings(&store, &codex, Some("official")).unwrap();
+        daemon.uninstall(Some(codex.clone())).unwrap();
+        let doc: toml_edit::DocumentMut = fs::read_to_string(codex.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(doc["user_note"].as_str(), Some("keep"));
+        assert_eq!(doc["agents"]["user"]["description"].as_str(), Some("mine"));
+        assert!(doc["agents"].get("companion_reviewer").is_none());
+    }
 
     #[test]
     fn status_clears_expired_cooldown_without_a_relay_request() {

@@ -3,6 +3,7 @@ mod account_models;
 mod api_service;
 mod content_encoding;
 mod events;
+mod model_preferences;
 mod moderation;
 mod plan_request;
 mod proxy;

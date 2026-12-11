@@ -377,7 +377,9 @@ function LaunchModeControl({
   const usesAgentIdentity = providerUsesAgentIdentity(provider);
   const isOfficialPat = providerUsesOfficialPat(provider);
   let directTitle = "直连需要 API Key 文件、官方账号 auth 文件或环境变量";
-  if (providerUsesChatgptPlan(provider)) {
+  if (provider.account?.authMode === "azure_api_key") {
+    directTitle = "Azure 的 GPT 模型与部署名称映射由 Companion 本地代理完成，请使用本地代理";
+  } else if (providerUsesChatgptPlan(provider)) {
     directTitle = "ChatGPT 套餐授权由 Companion 代理使用并续期；重新授权和撤销入口位于添加账号的 OAuth 页面";
   } else if (provider.kind === "official_codex") {
     if (canDirect) {

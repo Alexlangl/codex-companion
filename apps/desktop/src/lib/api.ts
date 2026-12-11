@@ -193,7 +193,7 @@ export function launchCli(input: CliLaunchRequest) {
 
 export function getSessionPage(
   codexDir?: string,
-  options: { query?: string; limit?: number; rebuild?: boolean } = {},
+  options: { query?: string; limit?: number; rebuild?: boolean; fullText?: boolean; archive?: string; requestId?: string } = {},
 ) {
   if (!isTauri()) {
     const sessions = [
@@ -231,6 +231,9 @@ export function getSessionPage(
     query: emptyToNull(options.query),
     limit: options.limit ?? 50,
     rebuild: options.rebuild ?? false,
+    fullText: options.fullText ?? false,
+    archive: options.archive ?? "all",
+    requestId: options.requestId ?? null,
   });
 }
 
@@ -471,6 +474,7 @@ export function updateApiKeyProvider(input: ApiKeyProviderUpdate) {
       refreshIntervalSeconds: input.refreshIntervalSeconds || existing.refreshIntervalSeconds,
       account: {
         ...(existing.account ?? {}),
+        authMode: input.azureApiKey == null ? existing.account?.authMode : input.azureApiKey ? "azure_api_key" : "apikey",
         email: input.providerDisplayName?.trim() || existing.account?.email || null,
         displayName: input.providerName.trim(),
         subscriptionType: "API Key",
@@ -575,6 +579,8 @@ export function importApiKeyProvider(input: {
   apiKey: string;
   envVar?: string;
   model?: string;
+  azureApiKey?: boolean;
+  azureDeployment?: string;
   refreshIntervalSeconds?: number;
   usageQueryEnabled?: boolean;
   usageQueryTemplate?: ProviderUsageQueryTemplate;
@@ -595,11 +601,12 @@ export function importApiKeyProvider(input: {
       websocketUrl: input.websocketUrl?.trim() || null,
       authRef: input.apiKey ? `file:${mockStatus.dataDir}/auth/api-keys/${id}.json` : input.envVar ? `env:${input.envVar}` : null,
       directAuthRef: input.envVar ? `env:${input.envVar}` : null,
-      modelMap: input.model ? { [input.model]: input.model } : {},
+      modelMap: input.model ? { [input.model]: input.azureApiKey ? input.azureDeployment || input.model : input.model } : {},
       priority: 100,
       enabled: true,
       refreshIntervalSeconds: input.refreshIntervalSeconds || 60,
       account: {
+        authMode: input.azureApiKey ? "azure_api_key" : "apikey",
         displayName: input.providerName,
         subscriptionType: "API Key",
         usageQuery: input.usageQueryEnabled
@@ -654,6 +661,8 @@ export function importApiKeyProvider(input: {
       apiKey: input.apiKey,
       envVar: emptyToNull(input.envVar),
       model: emptyToNull(input.model),
+      azureApiKey: input.azureApiKey ?? false,
+      azureDeployment: emptyToNull(input.azureDeployment),
       refreshIntervalSeconds: input.refreshIntervalSeconds ?? null,
       usageQuery: {
         enabled: Boolean(input.usageQueryEnabled),
@@ -1897,6 +1906,7 @@ function isTauri() {
 }
 
 function providerCanDirectConnect(provider: ProviderConfig) {
+  if (provider.account?.authMode === "azure_api_key") return false;
   if (provider.account?.authMode?.trim().toLowerCase() === "agentidentity") return false;
   if (providerEndpointIsChatCompletions(provider.baseUrl)) return false;
   const authRef = directAuthRef(provider);

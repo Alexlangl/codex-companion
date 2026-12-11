@@ -127,6 +127,18 @@ fn filter(value: &mut Value) {
     if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
         filter(response);
     }
+    let has_tools = value["tools"].as_array().is_some_and(|v| !v.is_empty())
+        || value["input"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "additional_tools"
+                    && item["tools"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
+            })
+        });
+    if value["tool_choice"] == "required" && !has_tools {
+        value.as_object_mut().unwrap().remove("tool_choice");
+    }
 }
 
 /// Apply only to protocol fields, never to opaque history or tool outputs.
@@ -172,6 +184,24 @@ pub(crate) fn normalize(headers: &mut HeaderMap, value: &mut Value, official: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_choice_is_removed_only_when_lite_removes_every_tool() {
+        let original = json!({"tools":[{"type":"web_search"}],"tool_choice":"required"});
+        for official in [true, false] {
+            let mut body = original.clone();
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER, HeaderValue::from_static("true"));
+            normalize(&mut headers, &mut body, official, false);
+            assert_eq!(body.get("tool_choice").is_none(), official);
+        }
+        let mut body = json!({"response":original,"client_metadata":{METADATA:true}});
+        normalize(&mut HeaderMap::new(), &mut body, true, false);
+        assert!(body["response"].get("tool_choice").is_none());
+        let mut unchanged = original.clone();
+        normalize(&mut HeaderMap::new(), &mut unchanged, true, false);
+        assert_eq!(unchanged, original);
+    }
 
     #[test]
     fn filters_protocol_tools_but_keeps_history_opaque() {

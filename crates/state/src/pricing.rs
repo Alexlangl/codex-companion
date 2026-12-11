@@ -309,6 +309,47 @@ impl PricingCatalog {
             .find_map(|candidate| self.models.get(&candidate))
     }
 
+    /// Group only recognized effort variants with an exact, equally priced base.
+    pub fn statistics_model_key(&self, raw_model: &str) -> String {
+        let normalized = normalize_model_key(raw_model);
+        let levels = [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ];
+        let base = normalized
+            .rsplit_once('@')
+            .and_then(|(base, suffix)| {
+                levels
+                    .contains(&suffix.strip_prefix("effort-").unwrap_or(suffix))
+                    .then_some(base)
+            })
+            .or_else(|| {
+                levels
+                    .iter()
+                    .find_map(|level| normalized.strip_suffix(&format!("-{level}")))
+            });
+        let Some(base) = base else {
+            return raw_model.to_string();
+        };
+        let Some(base_price) = self.models.get(base) else {
+            return raw_model.to_string();
+        };
+        let Some(variant_price) = self.find(raw_model) else {
+            return raw_model.to_string();
+        };
+        if base_price.input_per_million == variant_price.input_per_million
+            && base_price.cached_input_per_million == variant_price.cached_input_per_million
+            && base_price.cache_write_input_per_million
+                == variant_price.cache_write_input_per_million
+            && base_price.output_per_million == variant_price.output_per_million
+            && base_price.long_context_pricing == variant_price.long_context_pricing
+        {
+            base.to_string()
+        } else {
+            raw_model.to_string()
+        }
+    }
+
+    #[cfg(test)]
     pub fn estimate(
         &self,
         raw_model: &str,
@@ -318,12 +359,38 @@ impl PricingCatalog {
         cache_write_input_tokens: u64,
         output_tokens: u64,
     ) -> Option<(&ModelPricing, CostBreakdown)> {
+        self.estimate_with_multiplier(
+            raw_model,
+            provider_id,
+            fresh_input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            output_tokens,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_with_multiplier(
+        &self,
+        raw_model: &str,
+        provider_id: Option<&str>,
+        fresh_input_tokens: u64,
+        cached_input_tokens: u64,
+        cache_write_input_tokens: u64,
+        output_tokens: u64,
+        frozen_multiplier: Option<&str>,
+    ) -> Option<(&ModelPricing, CostBreakdown)> {
         let pricing = self.find(raw_model)?;
-        let multiplier = provider_id
+        let current_multiplier = provider_id
             .map(str::trim)
             .map(str::to_ascii_lowercase)
             .and_then(|provider_id| self.provider_multipliers.get(&provider_id).copied())
             .unwrap_or(Decimal::ONE);
+        let multiplier = frozen_multiplier
+            .and_then(|value| parse_decimal(value).ok())
+            .filter(|value| *value > Decimal::ZERO)
+            .unwrap_or(current_multiplier);
         let per_million = Decimal::from(TOKENS_PER_MILLION);
         let mut cost = CostBreakdown {
             fresh_input_usd: Decimal::from(fresh_input_tokens) * pricing.input_per_million
@@ -539,6 +606,67 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn reasoning_tiers_group_only_when_every_price_matches_exact_base() {
+        let mut catalog = PricingCatalog::builtin();
+        let base = catalog.find("gpt-6.1-terra").unwrap().clone();
+        assert_eq!(
+            catalog.statistics_model_key("gpt-6.1-terra@effort-high"),
+            "gpt-6.1-terra"
+        );
+        for field in 0..4 {
+            let mut variant = base.clone();
+            match field {
+                0 => variant.input_per_million += Decimal::ONE,
+                1 => variant.cached_input_per_million += Decimal::ONE,
+                2 => variant.cache_write_input_per_million += Decimal::ONE,
+                _ => variant.output_per_million += Decimal::ONE,
+            };
+            catalog.models.insert("gpt-6.1-terra-high".into(), variant);
+            assert_eq!(
+                catalog.statistics_model_key("gpt-6.1-terra-high"),
+                "gpt-6.1-terra-high"
+            );
+        }
+        catalog.models.insert("gpt-6.1-terra-high".into(), base);
+        assert_eq!(
+            catalog.statistics_model_key("gpt-6.1-terra-high"),
+            "gpt-6.1-terra"
+        );
+        assert_eq!(
+            catalog.statistics_model_key("gpt-unknown-high"),
+            "gpt-unknown-high"
+        );
+        assert_eq!(
+            catalog.statistics_model_key("gpt-6.1-terra@20261211"),
+            "gpt-6.1-terra@20261211"
+        );
+    }
+    #[test]
+    fn frozen_request_multiplier_survives_today_price_multiplier_changes() {
+        let mut pricing = PricingCatalog::builtin();
+        pricing
+            .provider_multipliers
+            .insert("p".into(), Decimal::from(9));
+        let (_, base) = pricing
+            .estimate("gpt-6.1-terra", None, 1000, 0, 0, 100)
+            .unwrap();
+        let (_, frozen) = pricing
+            .estimate_with_multiplier("gpt-6.1-terra", Some("p"), 1000, 0, 0, 100, Some("0.25"))
+            .unwrap();
+        assert_eq!(frozen.output_usd, base.output_usd / Decimal::from(4));
+        pricing
+            .provider_multipliers
+            .insert("p".into(), Decimal::from(15));
+        let (_, again) = pricing
+            .estimate_with_multiplier("gpt-6.1-terra", Some("p"), 1000, 0, 0, 100, Some("0.25"))
+            .unwrap();
+        assert_eq!(again.output_usd, frozen.output_usd);
+        let (_, legacy) = pricing
+            .estimate("gpt-6.1-terra", Some("p"), 1000, 0, 0, 100)
+            .unwrap();
+        assert_eq!(legacy.output_usd, base.output_usd * Decimal::from(15));
+    }
 
     #[test]
     fn matches_provider_prefix_dates_and_reasoning_suffixes() {

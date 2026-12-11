@@ -24,10 +24,13 @@ pub use auth::{
 };
 pub use codex_oauth::{
     ensure_codex_auth_snapshot, ensure_codex_auth_snapshot_detailed,
-    ensure_codex_auth_snapshot_with_status, ensure_codex_auth_snapshot_with_status_detailed,
-    load_codex_auth_snapshot, provider_uses_codex_oauth,
-    refresh_codex_auth_snapshot_after_unauthorized,
-    refresh_codex_auth_snapshot_after_unauthorized_detailed, CodexAuthSnapshot, CodexOAuthError,
+    ensure_codex_auth_snapshot_detailed_with_client, ensure_codex_auth_snapshot_with_status,
+    ensure_codex_auth_snapshot_with_status_detailed,
+    ensure_codex_auth_snapshot_with_status_detailed_with_client, load_codex_auth_snapshot,
+    provider_uses_codex_oauth, refresh_codex_auth_snapshot_after_unauthorized,
+    refresh_codex_auth_snapshot_after_unauthorized_detailed,
+    refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client, CodexAuthSnapshot,
+    CodexOAuthError,
 };
 pub use export::export_provider_json;
 pub use groups::{
@@ -39,7 +42,10 @@ pub use import::{
     import_provider_json, import_provider_json_many, parse_provider_import_draft,
     provider_import_progress, review_provider_json_many, ApiKeyProviderImportRequest,
 };
-pub use refresh::{refresh_provider_status, refresh_provider_status_background, test_provider};
+pub use refresh::{
+    refresh_provider_status, refresh_provider_status_background, test_provider,
+    test_provider_with_store,
+};
 pub use registry::{add_provider, list_providers, remove_provider, update_api_key_provider};
 pub use types::{
     ApiKeyProviderUpdate, GroupUpsert, ProviderExportFormat, ProviderExportOutput,

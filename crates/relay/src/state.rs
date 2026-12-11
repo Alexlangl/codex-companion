@@ -25,6 +25,7 @@ struct SessionAffinityBinding {
 pub(crate) struct RelayState {
     pub store: ConfigStore,
     pub client: reqwest::Client,
+    provider_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     pub api_service: ApiServiceStore,
     pub enforce_api_key: bool,
     pub websocket_session_headers: axum::http::HeaderMap,
@@ -75,6 +76,48 @@ impl Drop for ProviderRequestGuard {
 }
 
 impl RelayState {
+    pub(crate) fn provider_client(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<reqwest::Client, String> {
+        use codex_companion_core::runtime_preferences::{
+            account_proxy, provider_http_client_builder, AccountProxy,
+        };
+        use sha2::{Digest, Sha256};
+        let policy = account_proxy(&self.store, &provider.id).map_err(|e| e.to_string())?;
+        if cfg!(test) && policy == AccountProxy::Inherit {
+            return Ok(self.client.clone());
+        }
+        let resolved = codex_companion_core::runtime_preferences::provider_proxy_url(
+            &self.store,
+            &provider.id,
+            &provider.base_url,
+        )
+        .map_err(|e| e.to_string())?;
+        let key = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(policy, resolved)).map_err(|e| e.to_string())?)
+        );
+        let mut clients = self
+            .provider_clients
+            .lock()
+            .map_err(|_| "账号代理客户端锁不可用")?;
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = provider_http_client_builder(&self.store, &provider.id)
+            .map_err(|e| e.to_string())?
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "无法创建账号代理客户端")?;
+        if clients.len() >= 256 {
+            clients.clear();
+        }
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+
     #[cfg(test)]
     pub(crate) fn new(store: ConfigStore, client: reqwest::Client) -> Self {
         Self::new_with_api_key_floor(store, client, false)
@@ -109,6 +152,7 @@ impl RelayState {
             )),
             store,
             client,
+            provider_clients: Default::default(),
             api_service,
             enforce_api_key,
             websocket_session_headers: Default::default(),

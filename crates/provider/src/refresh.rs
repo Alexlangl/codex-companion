@@ -1,9 +1,12 @@
 use crate::account_refresh::{
-    provider_supports_api_key_usage, refresh_api_key_usage, refresh_official_codex_account_detailed,
+    provider_supports_api_key_usage, refresh_api_key_usage,
+    refresh_official_codex_account_with_builder,
 };
 use crate::agent_identity::{ensure_agent_identity_authorization, provider_uses_agent_identity};
 use crate::auth::resolve_auth_token;
-use crate::codex_oauth::{ensure_codex_auth_snapshot_detailed, provider_uses_codex_oauth};
+use crate::codex_oauth::{
+    ensure_codex_auth_snapshot_detailed_with_client, provider_uses_codex_oauth,
+};
 use crate::http::read_response_bytes_limited;
 use chrono::Utc;
 use codex_companion_core::{
@@ -58,6 +61,7 @@ impl ProviderTestFailure {
 
 #[derive(Debug, Clone)]
 struct ProviderRefreshSnapshot {
+    proxy: codex_companion_core::runtime_preferences::AccountProxy,
     provider: ProviderConfig,
     api_key: Option<Option<String>>,
     usage_credentials: Option<Option<Vec<u8>>>,
@@ -78,6 +82,7 @@ impl ProviderRefreshSnapshot {
             .and_then(|account| account.usage_query.as_ref())
             .map(|_| std::fs::read(crate::registry::usage_query_credential_path(store, id)).ok());
         Ok(Self {
+            proxy: codex_companion_core::runtime_preferences::account_proxy(store, id)?,
             provider,
             api_key,
             usage_credentials,
@@ -85,7 +90,9 @@ impl ProviderRefreshSnapshot {
     }
 
     fn is_current(&self, store: &ConfigStore, current: &ProviderConfig) -> bool {
-        &self.provider == current
+        provider_configuration_matches(&self.provider, current)
+            && codex_companion_core::runtime_preferences::account_proxy(store, &current.id)
+                .is_ok_and(|proxy| proxy == self.proxy)
             && self
                 .api_key
                 .as_ref()
@@ -102,6 +109,34 @@ impl ProviderRefreshSnapshot {
     }
 }
 
+fn provider_configuration_matches(expected: &ProviderConfig, current: &ProviderConfig) -> bool {
+    fn without_live_quota(provider: &ProviderConfig) -> ProviderConfig {
+        let mut provider = provider.clone();
+        if provider.kind == ProviderKind::OfficialCodex {
+            if let Some(account) = provider.account.as_mut() {
+                account.quota_label = None;
+                account.quota_percent = None;
+                account.quota_reset_at = None;
+                account.quota_windows.clear();
+                account.model_quota_windows.clear();
+                account.quota_updated_at.clear();
+                account.quota_hourly_present = None;
+                account.quota_weekly_present = None;
+            }
+            // A first live observation can create an otherwise empty account.
+            if provider.account.as_ref()
+                == Some(&codex_companion_core::ProviderAccountInfo::default())
+            {
+                provider.account = None;
+            }
+        }
+        provider
+    }
+    // Keep identity, credentials and every user setting strict; only allowance
+    // observations may change while a polling request is in flight.
+    without_live_quota(expected) == without_live_quota(current)
+}
+
 pub async fn test_provider(provider: &ProviderConfig) -> std::result::Result<(), String> {
     test_provider_detailed(provider)
         .await
@@ -111,11 +146,40 @@ pub async fn test_provider(provider: &ProviderConfig) -> std::result::Result<(),
 pub async fn test_provider_detailed(
     provider: &ProviderConfig,
 ) -> std::result::Result<(), ProviderTestFailure> {
+    test_provider_with_context(None, provider).await
+}
+pub async fn test_provider_with_store(
+    store: &ConfigStore,
+    provider: &ProviderConfig,
+) -> std::result::Result<(), String> {
+    test_provider_with_context(Some(store), provider)
+        .await
+        .map_err(|failure| failure.message)
+}
+async fn test_provider_with_context(
+    store: Option<&ConfigStore>,
+    provider: &ProviderConfig,
+) -> std::result::Result<(), ProviderTestFailure> {
+    let builder = || -> std::result::Result<reqwest::ClientBuilder, ProviderTestFailure> {
+        match store {
+            Some(store) => codex_companion_core::runtime_preferences::provider_http_client_builder(
+                store,
+                &provider.id,
+            )
+            .map_err(|_| ProviderTestFailure::network("账号代理设置无效".into())),
+            None => Ok(http_client_builder()),
+        }
+    };
     if crate::chatgpt_plan::is_chatgpt_plan(provider) {
-        let token = crate::chatgpt_plan::ensure_plan_access(provider)
+        let token_client = builder()?
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ProviderTestFailure::network("套餐客户端无法创建".into()))?;
+        let token = crate::chatgpt_plan::ensure_plan_access_with_client(provider, &token_client)
             .await
             .map_err(ProviderTestFailure::auth)?;
-        let client = http_client_builder()
+        let client = builder()?
             .timeout(std::time::Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -153,7 +217,7 @@ pub async fn test_provider_detailed(
     }
     if provider.kind == ProviderKind::OfficialCodex {
         if provider_uses_agent_identity(provider) {
-            let client = http_client_builder()
+            let client = builder()?
                 .timeout(std::time::Duration::from_secs(15))
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .build()
@@ -176,7 +240,11 @@ pub async fn test_provider_detailed(
                 });
         }
         if provider_uses_codex_oauth(provider) {
-            return ensure_codex_auth_snapshot_detailed(provider)
+            let client = builder()?
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|_| ProviderTestFailure::network("OAuth 客户端无法创建".into()))?;
+            return ensure_codex_auth_snapshot_detailed_with_client(provider, &client)
                 .await
                 .map(|_| ())
                 .map_err(ProviderTestFailure::oauth);
@@ -187,19 +255,26 @@ pub async fn test_provider_detailed(
             .ok_or_else(|| ProviderTestFailure::auth("官方 PAT 缺少 access_token"));
     }
 
-    let client = http_client_builder()
+    let mut client_builder = builder()?
         .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_secs(5));
+    if codex_companion_core::provider_uses_azure_api_key(provider) {
+        // Custom api-key headers must never follow a cross-origin redirect.
+        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let client = client_builder
         .build()
         .map_err(|error| ProviderTestFailure::network(format!("network client failed: {error}")))?;
     let url = format!(
         "{}/models",
         provider_api_base_url(&provider.base_url).trim_end_matches('/')
     );
-    let mut request = client.get(url);
-    if let Some(token) = resolve_auth_token(provider) {
-        request = request.bearer_auth(token);
-    }
+    let token = resolve_auth_token(provider);
+    let request = codex_companion_core::authorize_provider_request(
+        provider,
+        client.get(url),
+        token.as_deref(),
+    );
     let response = request
         .send()
         .await
@@ -270,17 +345,24 @@ pub(crate) async fn refresh_provider_status_inner(
                 "绑定的官方账号不可用，请重新绑定授权",
             ))
         } else {
-            test_provider_detailed(&provider).await
+            test_provider_with_context(Some(store), &provider).await
         }
     } else if provider.kind == ProviderKind::OfficialCodex {
-        let health_result = test_provider_detailed(&provider).await;
+        let health_result = test_provider_with_context(Some(store), &provider).await;
         if health_result.is_ok() && provider_uses_codex_oauth(&provider) {
             // The check may have synchronized or refreshed this credential.
             // Later results must not overwrite a concurrent reauthorization.
             snapshot.api_key = Some(resolve_auth_token(&provider));
             match tokio::time::timeout(
                 std::time::Duration::from_secs(35),
-                refresh_official_codex_account_detailed(&provider, client_version.as_deref()),
+                refresh_official_codex_account_with_builder(
+                    &provider,
+                    client_version.as_deref(),
+                    codex_companion_core::runtime_preferences::provider_http_client_builder(
+                        store,
+                        &provider.id,
+                    )?,
+                ),
             )
             .await
             {
@@ -321,9 +403,9 @@ pub(crate) async fn refresh_provider_status_inner(
         }
         // Usage endpoints may use different credentials and hosts. Their success must not
         // clear relay auth/rate-limit/network failures for the actual provider endpoint.
-        test_provider_detailed(&provider).await
+        test_provider_with_context(Some(store), &provider).await
     } else {
-        test_provider_detailed(&provider).await
+        test_provider_with_context(Some(store), &provider).await
     };
     if let Some(error) = api_usage_error.as_deref() {
         let _ = append_diagnostic_log(
@@ -383,7 +465,21 @@ fn persist_refresh_outcome(
                     mark_success(health);
                 }
                 if let Some(provider) = config.providers.get_mut(id) {
-                    if let Some(account) = account_result {
+                    if let Some(mut account) = account_result {
+                        if provider.kind == ProviderKind::OfficialCodex {
+                            if let Some(previous) = &provider.account {
+                                codex_companion_core::quota_observation::reconcile_polled_account(
+                                    previous,
+                                    &mut account,
+                                );
+                            }
+                            let _ = codex_companion_core::quota_observation::record_history(
+                                &store.data_dir(),
+                                id,
+                                &account,
+                                now,
+                            );
+                        }
                         provider.account = Some(account);
                     } else if api_usage_error.is_some() {
                         preserve_usage_after_refresh_failure(provider, now);
@@ -526,6 +622,141 @@ mod tests {
             refresh_interval_seconds: default_refresh_interval_seconds(),
             account: Some(ProviderAccountInfo::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn account_health_probe_uses_explicit_account_proxy() {
+        use axum::{routing::any, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(any(|| async { r#"{"data":[{"id":"gpt-fixture"}]}"# })),
+            )
+            .await
+            .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(root.path().join("config.json"));
+        let mut provider = api_provider();
+        provider.base_url = "http://not-resolvable.invalid/v1".into();
+        let mut preferences =
+            codex_companion_core::runtime_preferences::RuntimePreferences::default();
+        preferences.account_proxies.insert(
+            provider.id.clone(),
+            codex_companion_core::runtime_preferences::AccountProxy::Url {
+                url: format!("http://{address}"),
+                bypass: vec![],
+            },
+        );
+        codex_companion_core::runtime_preferences::save(&store, &preferences).unwrap();
+        test_provider_with_store(&store, &provider).await.unwrap();
+        server.abort();
+    }
+    #[test]
+    fn live_quota_during_polling_preserves_refresh_metadata_and_current_allowances() {
+        use codex_companion_core::quota_observation::{record_observation, QuotaObservation};
+        let root = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(root.path().join("config.json"));
+        let mut provider = official_provider(&root.path().join("missing-auth.json"));
+        let old = Utc::now() - chrono::Duration::minutes(10);
+        provider.account = Some(ProviderAccountInfo {
+            account_id: Some("workspace".into()),
+            user_id: Some("user".into()),
+            last_refresh_at: Some(old.to_rfc3339()),
+            quota_weekly_present: Some(true),
+            quota_windows: vec![ProviderQuotaWindow {
+                label: "Week".into(),
+                remaining_percent: 70.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        store
+            .update(|config| {
+                config
+                    .providers
+                    .insert(provider.id.clone(), provider.clone());
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = ProviderRefreshSnapshot::capture(&store, &provider.id).unwrap();
+        for (pool, used) in [("codex", 60), ("gpt-6.2-astra", 90)] {
+            let event = serde_json::json!({"type":"codex.rate_limits","metered_limit_name":pool,"rate_limits":{"primary":{"used_percent":used,"window_minutes":300,"reset_at":2000000000}}});
+            record_observation(
+                &store,
+                &provider,
+                &QuotaObservation::from_event(&event).unwrap(),
+            )
+            .unwrap();
+        }
+        let current = store.load().unwrap().providers[&provider.id].clone();
+        assert!(snapshot.is_current(&store, &current));
+        let model_at =
+            current.account.as_ref().unwrap().quota_updated_at["gpt-6.2-astra:5h"].clone();
+        let mut result = provider.account.clone().unwrap();
+        result.subscription_type = Some("PRO".into());
+        result.last_refresh_at = Some(Utc::now().to_rfc3339());
+        result.quota_windows = vec![ProviderQuotaWindow {
+            label: "5h".into(),
+            remaining_percent: 80.0,
+            window_minutes: Some(300),
+            reset_at: Some(
+                chrono::DateTime::from_timestamp(2000000000, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+            ),
+        }];
+        persist_refresh_outcome(&store, &provider.id, &snapshot, Ok(()), Some(result), None)
+            .unwrap();
+        let saved = store.load().unwrap().providers[&provider.id]
+            .account
+            .clone()
+            .unwrap();
+        assert_eq!(saved.subscription_type.as_deref(), Some("PRO"));
+        assert_eq!(
+            saved
+                .quota_windows
+                .iter()
+                .find(|v| v.label == "5h")
+                .unwrap()
+                .remaining_percent,
+            40.0
+        );
+        assert_eq!(
+            saved.model_quota_windows["gpt-6.2-astra"][0].remaining_percent,
+            10.0
+        );
+        assert_eq!(saved.quota_updated_at["gpt-6.2-astra:5h"], model_at);
+        assert_eq!(saved.quota_updated_at["codex:Week"], old.to_rfc3339());
+        let mut replaced = current.clone();
+        replaced.account.as_mut().unwrap().user_id = Some("replacement".into());
+        assert!(!snapshot.is_current(&store, &replaced));
+        replaced = current;
+        replaced.name = "user renamed while polling".into();
+        assert!(!snapshot.is_current(&store, &replaced));
+    }
+
+    #[test]
+    fn changing_proxy_invalidates_an_inflight_health_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(root.path().join("config.json"));
+        let provider = api_provider();
+        store
+            .update(|config| {
+                config
+                    .providers
+                    .insert(provider.id.clone(), provider.clone());
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = ProviderRefreshSnapshot::capture(&store, &provider.id).unwrap();
+        let mut preferences =
+            codex_companion_core::runtime_preferences::RuntimePreferences::default();
+        preferences.global_proxy = codex_companion_core::runtime_preferences::AccountProxy::Direct;
+        codex_companion_core::runtime_preferences::save(&store, &preferences).unwrap();
+        assert!(!snapshot.is_current(&store, &provider));
     }
 
     #[tokio::test]

@@ -1,0 +1,6 @@
+.runtime-settings { min-width: 0; }
+.runtime-settings .field { margin-block: 12px; }
+.runtime-settings .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 12px; }
+.runtime-settings :is(p, li, code) { overflow-wrap: anywhere; }
+.runtime-settings :is(input, select) { max-width: 100%; }
+.runtime-settings :is(input, select, button):focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }

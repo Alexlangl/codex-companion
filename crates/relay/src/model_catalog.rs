@@ -55,7 +55,7 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
             model
                 .get("slug")
                 .and_then(Value::as_str)
-                .is_some_and(|slug| slug.starts_with("gpt-"))
+                .is_some_and(|slug| codex_companion_core::is_gpt_text_model(slug))
         });
         for model in models {
             codex_companion_core::repair_codex_model_metadata(model);
@@ -71,7 +71,7 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
         .iter()
         .filter_map(|item| {
             let slug = item.get("id").and_then(Value::as_str)?.trim();
-            if !slug.starts_with("gpt-") {
+            if !codex_companion_core::is_gpt_text_model(slug) {
                 return None;
             }
             let mut model = template.clone();
@@ -123,6 +123,12 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
                 "tool_mode",
                 "visibility",
                 "supported_in_api",
+                "additional_speed_tiers",
+                "service_tiers",
+                "default_service_tier",
+                "web_search",
+                "base_instructions",
+                "model_messages",
             ] {
                 if let Some(value) = item.get(field) {
                     model[field] = value.clone();
@@ -138,6 +144,17 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_model_metadata_keeps_only_its_own_declared_speed_tiers() {
+        let mut catalog = json!({"data":[{"id":"gpt-test","additional_speed_tiers":["fast"],"service_tiers":["priority"],"default_service_tier":"priority"},{"id":"gpt-other"},{"id":"gpt-image-2"}]});
+        adapt_codex_model_catalog(&mut catalog);
+        let models = catalog["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["additional_speed_tiers"], json!(["fast"]));
+        assert_eq!(models[0]["service_tiers"], json!(["priority"]));
+        assert_ne!(models[1]["additional_speed_tiers"], json!(["fast"]));
+    }
     #[test]
     fn new_gpt_models_rank_first_and_keep_provider_metadata() {
         let mut catalog = json!({"data":[{"id":"gpt-6.2-astra"},{"id":"gpt-6.1-sol"},

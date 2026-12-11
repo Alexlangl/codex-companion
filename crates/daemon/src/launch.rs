@@ -1,4 +1,4 @@
-use crate::models::discover_relay_model_slugs;
+use crate::models::discover_relay_model_slugs_with_store;
 use crate::runtime::CompanionDaemon;
 use codex_companion_core::{
     default_codex_dir, provider_direct_auth_ref, provider_endpoint_is_chat_completions,
@@ -13,7 +13,7 @@ use codex_companion_provider::{
 use codex_companion_state::{
     companion_model_catalog_path, doctor, install_companion_provider_for_relay,
     install_direct_provider_with_options, official_codex_auth_is_resolvable,
-    official_codex_oauth_is_resolvable, repair_state, CodexInstallSnapshot,
+    official_codex_oauth_is_resolvable, repair_state_for_launch, CodexInstallSnapshot,
     CodexOfficialAuthStatus, DirectInstallOptions,
 };
 use std::collections::BTreeSet;
@@ -34,14 +34,42 @@ impl CompanionDaemon {
     pub fn preview_cli_command(&self, request: &CliLaunchRequest) -> Result<String> {
         let mut request = request.clone();
         request.working_directory = resolve_working_directory(&request)?;
-        Ok(cli_shell_command(&request))
+        let home = request
+            .codex_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_codex_dir)?;
+        resolved_cli_shell_command(&request, &home)
     }
 
     pub fn launch_cli(&self, mut request: CliLaunchRequest) -> Result<CliLaunchOutcome> {
         request.working_directory = resolve_working_directory(&request)?;
         let terminal = resolve_terminal(request.terminal.clone());
-        let command = cli_shell_command(&request);
-        let launched = launch_cli_terminal(&terminal, &request.working_directory, &command);
+        let home = request
+            .codex_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(default_codex_dir)?;
+        let command = resolved_cli_shell_command(&request, &home)?;
+        let config = self.store.load()?;
+        let mut environment = config
+            .app
+            .last_codex_target_provider_id
+            .as_deref()
+            .map(|id| {
+                codex_companion_core::runtime_preferences::provider_desktop_environment(
+                    &self.store,
+                    id,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+        environment.push(("CODEX_HOME".into(), home.to_string_lossy().into_owned()));
+        let script = private_cli_script(&self.store.data_dir(), &command, &environment, &terminal)?;
+        let launched = launch_cli_terminal(&terminal, &request.working_directory, &script.command);
+        if !launched {
+            let _ = fs::remove_file(&script.path);
+        }
         self.store.update(|config| {
             config.app.preferred_terminal = terminal.clone();
             config
@@ -90,9 +118,24 @@ impl CompanionDaemon {
         );
         let selected = selected_providers_for_group(&previous_config, &group);
         let token_source = group_relay_token_source(&group, &selected);
-        let models =
-            relay_model_slugs_with_discovery(&selected, &previous_config.relay.account_protection);
+        let models = relay_model_slugs_with_discovery(
+            &self.store,
+            &selected,
+            &previous_config.relay.account_protection,
+        );
         let official_auth_provider = relay_official_auth_provider(&previous_config, &selected);
+        let mut launch_environment =
+            codex_companion_core::runtime_preferences::provider_desktop_environment(
+                &self.store,
+                official_auth_provider
+                    .as_ref()
+                    .map(|p| p.id.as_str())
+                    .unwrap_or(""),
+            )?;
+        launch_environment.push((
+            "CODEX_HOME".into(),
+            codex_dir.to_string_lossy().into_owned(),
+        ));
         let relay_install = install_relay_for_launch(
             &codex_dir,
             &previous_config.relay,
@@ -102,25 +145,42 @@ impl CompanionDaemon {
             previous_config.app.preserve_official_codex_auth,
         )?;
         let RelayInstallOutcome {
-            codex,
+            mut codex,
             install_snapshot,
             client_restart_required,
         } = relay_install;
+        let model_settings = match codex_companion_state::apply_codex_settings(
+            &self.store,
+            &codex_dir,
+            selected.first().map(|p| p.id.as_str()),
+        ) {
+            Ok(report) => report,
+            Err(error) => return Err(rollback_launch_install(install_snapshot, error)),
+        };
+        append_model_settings_warnings(&mut codex, &model_settings);
         if let Err(error) =
             self.commit_group_relay_launch(group_id, &previous_config.relay.base_url())
         {
             return Err(rollback_launch_install(install_snapshot, error));
         }
         let restart_required = restart_required
+            || launch_proxy_changed(&self.store, &launch_environment)
             || client_restart_required
+            || model_settings.restart_required
             || repair_preview_requires_client_restart(
                 &codex_dir,
                 COMPANION_PROVIDER_ID.to_string(),
             );
         stop_codex_before_repair(restart_required);
-        let repair = repair_for_launch(&codex_dir, COMPANION_PROVIDER_ID.to_string());
+        let repair = repair_for_launch(
+            &codex_dir,
+            COMPANION_PROVIDER_ID.to_string(),
+            &launch_environment,
+        );
         let restart_required = restart_required || repair_requires_client_restart(&repair);
-        let codex_launch = ensure_codex_started(restart_required);
+        let codex_launch =
+            ensure_codex_started_with_environment(restart_required, launch_environment.clone());
+        record_launch_proxy(&self.store, &launch_environment, codex_launch);
 
         Ok(CodexLaunchOutcome {
             mode: CodexLaunchMode::GroupRelay,
@@ -194,6 +254,15 @@ impl CompanionDaemon {
             }
         };
 
+        let mut launch_environment =
+            codex_companion_core::runtime_preferences::provider_desktop_environment(
+                &self.store,
+                &provider.id,
+            )?;
+        launch_environment.push((
+            "CODEX_HOME".into(),
+            codex_dir.to_string_lossy().into_owned(),
+        ));
         if should_direct {
             let install_snapshot = CodexInstallSnapshot::capture(&codex_dir)?;
             let client_target = CodexLaunchTarget::from_env();
@@ -203,7 +272,7 @@ impl CompanionDaemon {
             if client_was_running {
                 stop_codex_and_wait(&client_target);
             }
-            let codex = match install_direct_provider_with_options(
+            let mut codex = match install_direct_provider_with_options(
                 Some(codex_dir.clone()),
                 &provider,
                 DirectInstallOptions {
@@ -216,6 +285,19 @@ impl CompanionDaemon {
                     return Err(error);
                 }
             };
+            let model_settings = match codex_companion_state::apply_codex_settings(
+                &self.store,
+                &codex_dir,
+                Some(&provider.id),
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    let error = rollback_launch_install(install_snapshot, error);
+                    restart_client_after_direct_failure(&client_target, client_was_running);
+                    return Err(error);
+                }
+            };
+            append_model_settings_warnings(&mut codex, &model_settings);
             if let Err(error) = self.commit_direct_provider_launch(
                 &provider,
                 config_snapshot.app.preserve_official_codex_auth,
@@ -225,17 +307,19 @@ impl CompanionDaemon {
                 return Err(error);
             }
             let target_provider_id = direct_repair_target_provider_id(&provider);
-            let repair = repair_for_launch(&codex_dir, target_provider_id.clone());
+            let repair =
+                repair_for_launch(&codex_dir, target_provider_id.clone(), &launch_environment);
             let restart_required = true;
             // Let the config/auth writes settle before launching the desktop
             // client. The old process is already gone, so it cannot write its
             // stale in-memory settings back over the direct provider.
             thread::sleep(Duration::from_millis(750));
             let codex_launch = if manage_client {
-                ensure_codex_started(true)
+                ensure_codex_started_with_environment(true, launch_environment.clone())
             } else {
                 CodexProcessLaunch::none()
             };
+            record_launch_proxy(&self.store, &launch_environment, codex_launch);
             return Ok(CodexLaunchOutcome {
                 mode: CodexLaunchMode::ProviderDirect,
                 target_id: provider.id.clone(),
@@ -259,6 +343,7 @@ impl CompanionDaemon {
         );
         let token_source = provider_relay_token_source(&provider);
         let models = relay_model_slugs_with_discovery(
+            &self.store,
             std::slice::from_ref(&provider),
             &config_snapshot.relay.account_protection,
         );
@@ -273,25 +358,42 @@ impl CompanionDaemon {
             config_snapshot.app.preserve_official_codex_auth,
         )?;
         let RelayInstallOutcome {
-            codex,
+            mut codex,
             install_snapshot,
             client_restart_required,
         } = relay_install;
+        let model_settings = match codex_companion_state::apply_codex_settings(
+            &self.store,
+            &codex_dir,
+            Some(&provider.id),
+        ) {
+            Ok(report) => report,
+            Err(error) => return Err(rollback_launch_install(install_snapshot, error)),
+        };
+        append_model_settings_warnings(&mut codex, &model_settings);
         if let Err(error) =
             self.commit_provider_relay_launch(&provider.id, &config_snapshot.relay.base_url())
         {
             return Err(rollback_launch_install(install_snapshot, error));
         }
         let restart_required = restart_required
+            || launch_proxy_changed(&self.store, &launch_environment)
             || client_restart_required
+            || model_settings.restart_required
             || repair_preview_requires_client_restart(
                 &codex_dir,
                 COMPANION_PROVIDER_ID.to_string(),
             );
         stop_codex_before_repair(restart_required);
-        let repair = repair_for_launch(&codex_dir, COMPANION_PROVIDER_ID.to_string());
+        let repair = repair_for_launch(
+            &codex_dir,
+            COMPANION_PROVIDER_ID.to_string(),
+            &launch_environment,
+        );
         let restart_required = restart_required || repair_requires_client_restart(&repair);
-        let codex_launch = ensure_codex_started(restart_required);
+        let codex_launch =
+            ensure_codex_started_with_environment(restart_required, launch_environment.clone());
+        record_launch_proxy(&self.store, &launch_environment, codex_launch);
 
         Ok(CodexLaunchOutcome {
             mode: CodexLaunchMode::ProviderRelay,
@@ -532,23 +634,33 @@ fn resolve_working_directory(request: &CliLaunchRequest) -> Result<PathBuf> {
     Ok(request.working_directory.clone())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(test, not(target_os = "windows")))]
 fn cli_shell_command(request: &CliLaunchRequest) -> String {
+    cli_shell_command_with_program(request, "codex")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cli_shell_command_with_program(request: &CliLaunchRequest, program: &str) -> String {
     let codex_command = request
         .resume_session_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|session_id| format!("codex resume {}", shell_quote(session_id)))
-        .unwrap_or_else(|| "codex".to_string());
+        .map(|session_id| format!("{program} resume {}", shell_quote(session_id)))
+        .unwrap_or_else(|| program.to_string());
     format!(
         "cd {} && {codex_command}",
         shell_quote(&request.working_directory.to_string_lossy())
     )
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 fn cli_shell_command(request: &CliLaunchRequest) -> String {
+    cli_shell_command_with_program(request, "codex")
+}
+
+#[cfg(target_os = "windows")]
+fn cli_shell_command_with_program(request: &CliLaunchRequest, program: &str) -> String {
     let terminal = resolve_terminal(request.terminal.clone());
     let resume_session_id = request
         .resume_session_id
@@ -559,15 +671,164 @@ fn cli_shell_command(request: &CliLaunchRequest) -> String {
         let working_directory =
             powershell_single_quote(&request.working_directory.to_string_lossy());
         let codex_command = resume_session_id
-            .map(|session_id| format!("codex resume '{}'", powershell_single_quote(session_id)))
-            .unwrap_or_else(|| "codex".to_string());
+            .map(|session_id| format!("{program} resume '{}'", powershell_single_quote(session_id)))
+            .unwrap_or_else(|| program.to_string());
         return format!("Set-Location -LiteralPath '{working_directory}'; {codex_command}");
     }
     let working_directory = cmd_quote(&request.working_directory.to_string_lossy());
     let codex_command = resume_session_id
-        .map(|session_id| format!("codex resume {}", cmd_quote(session_id)))
-        .unwrap_or_else(|| "codex".to_string());
+        .map(|session_id| format!("{program} resume {}", cmd_quote(session_id)))
+        .unwrap_or_else(|| program.to_string());
     format!("cd /d {working_directory} && {codex_command}")
+}
+
+fn resolved_cli_shell_command(request: &CliLaunchRequest, home: &Path) -> Result<String> {
+    let installation = crate::codex_tools::resolve_cli(home)
+        .map_err(|error| CompanionError::InvalidConfig(format!("查找 Codex CLI 失败: {error}")))?
+        .ok_or_else(|| {
+            CompanionError::InvalidConfig(
+                "没有找到可用 Codex CLI，请在工具管理中安装或检查路径".into(),
+            )
+        })?;
+    let mut arguments = Vec::new();
+    if let Some((distribution, linux_home)) = crate::codex_tools::wsl_home(home) {
+        arguments.extend([
+            "wsl.exe".to_string(),
+            "--distribution".into(),
+            distribution,
+            "--cd".into(),
+        ]);
+        let working_directory = crate::codex_tools::wsl_home(&request.working_directory)
+            .map(|(_, path)| path)
+            .unwrap_or_else(|| request.working_directory.to_string_lossy().into_owned());
+        arguments.extend([
+            working_directory,
+            "--exec".into(),
+            "env".into(),
+            format!("CODEX_HOME={linux_home}"),
+            installation.path.to_string_lossy().into_owned(),
+        ]);
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        arguments.extend(["env".into(), format!("CODEX_HOME={}", home.display())]);
+        arguments.push(installation.path.to_string_lossy().into_owned());
+    }
+    #[cfg(not(target_os = "windows"))]
+    let program = arguments
+        .iter()
+        .map(|value| shell_quote(value))
+        .collect::<Vec<_>>()
+        .join(" ");
+    #[cfg(target_os = "windows")]
+    let program = if matches!(
+        resolve_terminal(request.terminal.clone()),
+        TerminalKind::PowerShell | TerminalKind::Pwsh
+    ) {
+        format!(
+            "& {}",
+            arguments
+                .iter()
+                .map(|value| format!("'{}'", powershell_single_quote(value)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else {
+        arguments
+            .iter()
+            .map(|value| cmd_quote(value))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    Ok(cli_shell_command_with_program(request, &program))
+}
+
+struct PrivateCliScript {
+    path: PathBuf,
+    command: String,
+}
+
+fn private_cli_script(
+    data: &Path,
+    command: &str,
+    environment: &[(String, String)],
+    terminal: &TerminalKind,
+) -> Result<PrivateCliScript> {
+    let directory = data.join("private/cli-launch");
+    fs::create_dir_all(&directory).map_err(|error| CompanionError::io(&directory, error))?;
+    let temporary = tempfile::Builder::new()
+        .prefix("launch-")
+        .suffix(if cfg!(windows) { ".ps1" } else { ".sh" })
+        .tempfile_in(&directory)
+        .map_err(|error| CompanionError::io(&directory, error))?;
+    let path = temporary.path().to_path_buf();
+    #[cfg(not(target_os = "windows"))]
+    let script = {
+        let _ = terminal;
+        let mut text = format!(
+            "#!/bin/sh\nset +x\nrm -f -- {}\n",
+            shell_quote(&path.to_string_lossy())
+        );
+        for (key, value) in environment {
+            if !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(CompanionError::InvalidConfig("无效环境变量名称".into()));
+            }
+            text.push_str(&format!("export {key}={}\n", shell_quote(value)));
+        }
+        text.push_str(command);
+        text.push('\n');
+        text
+    };
+    #[cfg(target_os = "windows")]
+    let script = {
+        let mut text =
+            "Set-PSDebug -Off\nRemove-Item -LiteralPath $PSCommandPath -Force\n".to_string();
+        for (key, value) in environment {
+            if !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(CompanionError::InvalidConfig("无效环境变量名称".into()));
+            }
+            text.push_str(&format!(
+                "[Environment]::SetEnvironmentVariable('{}', '{}', 'Process')\n",
+                powershell_single_quote(key),
+                powershell_single_quote(value)
+            ));
+        }
+        let names = environment
+            .iter()
+            .filter(|(key, _)| key != "CODEX_HOME")
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>()
+            .join(":");
+        text.push_str(&format!("$env:WSLENV = $env:WSLENV + ':{}'\n", names));
+        if matches!(terminal, TerminalKind::PowerShell | TerminalKind::Pwsh) {
+            text.push_str(command);
+        } else {
+            text.push_str(&format!(
+                "& cmd.exe /d /s /c '{}'",
+                powershell_single_quote(command)
+            ));
+        }
+        text.push('\n');
+        text
+    };
+    codex_companion_core::atomic_write_private_file(&path, script.as_bytes())?;
+    // The terminal may start asynchronously. Keep the private script until it executes and deletes itself.
+    let (_, path) = temporary
+        .keep()
+        .map_err(|error| CompanionError::io(&path, error.error))?;
+    #[cfg(not(target_os = "windows"))]
+    let command = format!("sh {}", shell_quote(&path.to_string_lossy()));
+    #[cfg(target_os = "windows")]
+    let command = format!(
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}",
+        cmd_quote(&path.to_string_lossy())
+    );
+    Ok(PrivateCliScript { path, command })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -595,9 +856,47 @@ fn resolve_terminal(terminal: TerminalKind) -> TerminalKind {
 #[cfg(target_os = "macos")]
 fn launch_cli_terminal(
     terminal: &TerminalKind,
-    _working_directory: &std::path::Path,
+    working_directory: &std::path::Path,
     command: &str,
 ) -> bool {
+    if matches!(terminal, TerminalKind::Ghostty) {
+        return Command::new("open")
+            .args(ghostty_arguments(command, working_directory))
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    if matches!(terminal, TerminalKind::OxideTerm) {
+        let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let mut candidates = Vec::new();
+        for applications in [PathBuf::from("/Applications"), home.join("Applications")] {
+            for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+                candidates.push(applications.join(format!(
+                    "OxideTerm.app/Contents/Resources/cli-bin/{target}/oxideterm"
+                )));
+            }
+        }
+        candidates.push(home.join(".local/bin/oxideterm"));
+        let Some(cli) = candidates.into_iter().find(|path| path.is_file()) else {
+            return false;
+        };
+        let shell = terminal_shell();
+        return Command::new(cli)
+            .args(oxideterm_arguments(command, working_directory, &shell))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    if matches!(terminal, TerminalKind::WezTerm) {
+        let shell = terminal_shell();
+        return Command::new("open")
+            .args(["-na", "WezTerm", "--args", "start", "--cwd"])
+            .arg(working_directory)
+            .args(["--", &shell, shell_command_flag(&shell), command])
+            .status()
+            .is_ok_and(|status| status.success());
+    }
     let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
     let script = match terminal {
         TerminalKind::ITerm2 => format!(
@@ -652,17 +951,15 @@ fn launch_cli_terminal(
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn launch_cli_terminal(
-    _terminal: &TerminalKind,
+    terminal: &TerminalKind,
     working_directory: &std::path::Path,
     command: &str,
 ) -> bool {
-    for (program, args) in [
-        ("x-terminal-emulator", vec!["-e", "sh", "-lc", command]),
-        ("gnome-terminal", vec!["--", "sh", "-lc", command]),
-        ("konsole", vec!["-e", "sh", "-lc", command]),
-    ] {
+    let shell = terminal_shell();
+    for (program, args) in linux_terminal_arguments(terminal) {
         if Command::new(program)
             .args(args)
+            .args([shell.as_str(), shell_command_flag(&shell), command])
             .current_dir(working_directory)
             .spawn()
             .is_ok()
@@ -671,6 +968,86 @@ fn launch_cli_terminal(
         }
     }
     false
+}
+
+#[cfg(any(unix, test))]
+fn terminal_shell() -> String {
+    env::var("SHELL")
+        .ok()
+        .filter(|shell| Path::new(shell).is_file())
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+#[cfg(any(unix, test))]
+fn shell_command_flag(shell: &str) -> &'static str {
+    match Path::new(shell).file_name().and_then(|name| name.to_str()) {
+        Some("bash" | "zsh" | "fish") => "-lic",
+        _ => "-lc",
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ghostty_arguments(command: &str, cwd: &Path) -> Vec<String> {
+    let input = command
+        .replace('\\', "\\\\")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    vec![
+        "-na".into(),
+        "Ghostty".into(),
+        "--args".into(),
+        "--quit-after-last-window-closed=true".into(),
+        format!("--working-directory={}", cwd.display()),
+        format!("--input=raw:{input}\\n"),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn oxideterm_arguments(command: &str, cwd: &Path, shell: &str) -> Vec<String> {
+    vec![
+        "terminal".into(),
+        "--cwd".into(),
+        cwd.to_string_lossy().into_owned(),
+        "--".into(),
+        shell.into(),
+        shell_command_flag(shell).into(),
+        command.into(),
+    ]
+}
+
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
+fn linux_terminal_arguments(preferred: &TerminalKind) -> Vec<(&'static str, Vec<&'static str>)> {
+    let selected = match preferred {
+        TerminalKind::GnomeTerminal => "gnome-terminal",
+        TerminalKind::Konsole => "konsole",
+        TerminalKind::XfceTerminal => "xfce4-terminal",
+        TerminalKind::Ptyxis => "ptyxis",
+        TerminalKind::GnomeConsole => "kgx",
+        TerminalKind::Terminator => "terminator",
+        TerminalKind::WezTerm => "wezterm",
+        TerminalKind::Foot => "foot",
+        TerminalKind::Ghostty => "ghostty",
+        TerminalKind::XdgTerminal => "xdg-terminal-exec",
+        _ => "",
+    };
+    let mut candidates = vec![
+        ("gnome-terminal", vec!["--"]),
+        ("konsole", vec!["-e"]),
+        ("xfce4-terminal", vec!["-x"]),
+        ("ghostty", vec!["-e"]),
+        ("ptyxis", vec!["--"]),
+        ("kgx", vec!["--"]),
+        ("terminator", vec!["-x"]),
+        ("wezterm", vec!["start", "--"]),
+        ("foot", vec![]),
+        ("x-terminal-emulator", vec!["-e"]),
+        ("xdg-terminal-exec", vec!["--"]),
+    ];
+    if let Some(index) = candidates.iter().position(|(name, _)| *name == selected) {
+        let selected = candidates.remove(index);
+        candidates.insert(0, selected);
+    }
+    candidates
 }
 
 pub fn provider_can_direct_connect(provider: &ProviderConfig) -> bool {
@@ -689,12 +1066,25 @@ pub fn provider_auto_prefers_relay(provider: &ProviderConfig) -> bool {
 }
 
 fn provider_requires_relay(provider: &ProviderConfig) -> bool {
-    codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider)
+    provider
+        .account
+        .as_ref()
+        .and_then(|account| account.auth_mode.as_deref())
+        == Some("azure_api_key")
+        || codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider)
         || (matches!(provider.kind, ProviderKind::OfficialCodex)
             && provider_uses_agent_identity(provider))
 }
 
 pub fn provider_relay_reason(provider: &ProviderConfig) -> &'static str {
+    if provider
+        .account
+        .as_ref()
+        .and_then(|account| account.auth_mode.as_deref())
+        == Some("azure_api_key")
+    {
+        return "Azure 的 GPT 模型与部署名称映射由 Companion 本地代理完成，不支持直连";
+    }
     if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider) {
         return "ChatGPT 套餐授权仅通过 Companion 本地代理使用并自动续期";
     }
@@ -782,6 +1172,7 @@ pub(crate) fn relay_model_slugs(providers: &[ProviderConfig]) -> Vec<String> {
 }
 
 pub(crate) fn relay_model_slugs_with_discovery(
+    store: &codex_companion_core::ConfigStore,
     providers: &[ProviderConfig],
     policy: &codex_companion_core::AccountProtection,
 ) -> Vec<String> {
@@ -789,7 +1180,7 @@ pub(crate) fn relay_model_slugs_with_discovery(
     // The relay is a custom Codex provider even when it routes to official
     // accounts. Codex can use its bundled list instead of querying /models,
     // so mixed groups need the discovered union in model_catalog_json too.
-    for slug in discover_relay_model_slugs(providers, policy) {
+    for slug in discover_relay_model_slugs_with_store(store, providers, policy) {
         if !models.contains(&slug) {
             models.push(slug);
         }
@@ -866,8 +1257,18 @@ pub(crate) fn direct_repair_target_provider_id(provider: &ProviderConfig) -> Str
     }
 }
 
-fn repair_for_launch(codex_dir: &std::path::Path, target_provider_id: String) -> RepairOutcome {
-    repair_state(RepairOptions {
+fn repair_for_launch(
+    codex_dir: &std::path::Path,
+    target_provider_id: String,
+    environment: &[(String, String)],
+) -> RepairOutcome {
+    if let Err(error) = crate::guardian::repair(
+        codex_dir,
+        &launch_environment_with_path(environment.to_vec()),
+    ) {
+        eprintln!("Guardian configuration validation skipped: {error}");
+    }
+    repair_state_for_launch(RepairOptions {
         codex_dir: codex_dir.to_path_buf(),
         history: true,
         plugins: true,
@@ -887,7 +1288,7 @@ fn repair_preview_requires_client_restart(
     codex_dir: &std::path::Path,
     target_provider_id: String,
 ) -> bool {
-    repair_state(RepairOptions {
+    repair_state_for_launch(RepairOptions {
         codex_dir: codex_dir.to_path_buf(),
         history: true,
         plugins: true,
@@ -990,8 +1391,12 @@ pub(crate) fn restart_codex_if_running() -> bool {
     start_codex(&target)
 }
 
-fn ensure_codex_started(restart_required: bool) -> CodexProcessLaunch {
-    let target = CodexLaunchTarget::from_env();
+fn ensure_codex_started_with_environment(
+    restart_required: bool,
+    environment: Vec<(String, String)>,
+) -> CodexProcessLaunch {
+    let mut target = CodexLaunchTarget::from_env();
+    target.environment = launch_environment_with_path(environment);
     let running = codex_running(&target);
     let action = codex_process_action(restart_required, running);
     if matches!(action, CodexProcessAction::None) {
@@ -1129,6 +1534,7 @@ struct CodexLaunchTarget {
     command: Option<String>,
     process_match: Option<String>,
     skip_restart: bool,
+    environment: Vec<(String, String)>,
 }
 
 impl CodexLaunchTarget {
@@ -1144,6 +1550,9 @@ impl CodexLaunchTarget {
         let explicit_app_name = env_text("CODEX_COMPANION_CLIENT_APP_NAME")
             .or_else(|| env_text("CODEX_COMPANION_CODEX_APP_NAME"));
         Self {
+            environment: launch_environment_with_path(
+                codex_companion_core::desktop_proxy_environment(),
+            ),
             app_names: explicit_app_name.map(|name| vec![name]).unwrap_or_else(|| {
                 command
                     .is_none()
@@ -1327,6 +1736,30 @@ fn powershell_single_quote(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+fn launch_environment_with_path(mut environment: Vec<(String, String)>) -> Vec<(String, String)> {
+    if cfg!(target_os = "macos") {
+        let mut paths: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        for path in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            let path = PathBuf::from(path);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        if let Ok(path) = std::env::join_paths(paths) {
+            environment.push(("PATH".into(), path.to_string_lossy().into_owned()));
+        }
+    }
+    environment
+}
+
 // Use one environment adapter for direct processes on every platform.
 fn client_command(program: &str, proxy_environment: &[(String, String)]) -> Command {
     let mut command = Command::new(program);
@@ -1336,7 +1769,7 @@ fn client_command(program: &str, proxy_environment: &[(String, String)]) -> Comm
 
 #[cfg(target_os = "macos")]
 fn start_codex(target: &CodexLaunchTarget) -> bool {
-    let proxy_environment = codex_companion_core::desktop_proxy_environment();
+    let proxy_environment = target.environment.clone();
     if let Some(command) = target.command.as_deref() {
         return client_command("/bin/sh", &proxy_environment)
             .args(["-lc", command])
@@ -1355,7 +1788,7 @@ fn start_codex(target: &CodexLaunchTarget) -> bool {
 
 #[cfg(target_os = "windows")]
 fn start_codex(target: &CodexLaunchTarget) -> bool {
-    let proxy_environment = codex_companion_core::desktop_proxy_environment();
+    let proxy_environment = target.environment.clone();
     if let Some(command) = target.command.as_deref() {
         return client_command("cmd", &proxy_environment)
             .args(["/C", "start", "", "cmd", "/C", command])
@@ -1405,7 +1838,7 @@ exit 0"#;
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn start_codex(target: &CodexLaunchTarget) -> bool {
-    let proxy_environment = codex_companion_core::desktop_proxy_environment();
+    let proxy_environment = target.environment.clone();
     if let Some(command) = target.command.as_deref() {
         return client_command("sh", &proxy_environment)
             .args(["-lc", command])
@@ -1421,6 +1854,66 @@ fn start_codex(target: &CodexLaunchTarget) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_argv_preserves_paths_and_uses_each_execute_protocol() {
+        let path = std::path::Path::new("/tmp/project ' $(not-a-command)");
+        let command = "sh '/tmp/private script.sh'";
+        let ghostty = super::ghostty_arguments(command, path);
+        assert!(ghostty.contains(&format!("--input=raw:{command}\\n")));
+        assert!(!ghostty.iter().any(|argument| argument == "-e"));
+        let oxide = super::oxideterm_arguments(command, path, "/bin/zsh");
+        assert_eq!(
+            &oxide[..4],
+            &["terminal", "--cwd", "/tmp/project ' $(not-a-command)", "--"]
+        );
+        assert_eq!(&oxide[4..], &["/bin/zsh", "-lic", command]);
+        let linux = super::linux_terminal_arguments(&super::TerminalKind::XfceTerminal);
+        assert_eq!(linux[0], ("xfce4-terminal", vec!["-x"]));
+        assert!(linux.contains(&("ptyxis", vec!["--"])));
+        assert!(linux.contains(&("kgx", vec!["--"])));
+        assert!(linux.contains(&("wezterm", vec!["start", "--"])));
+        assert!(linux.contains(&("foot", vec![])));
+        assert_eq!(linux.last(), Some(&("xdg-terminal-exec", vec!["--"])));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn private_cli_script_quotes_credentials_and_removes_itself_before_starting() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("space ' $ directory");
+        let output = root.path().join("result.txt");
+        let payload = "http://user:pa'ss\"$(touch SHOULD_NOT_EXIST)@localhost:1234";
+        let command = format!(
+            "printf '%s' \"$HTTP_PROXY\" > {}",
+            super::shell_quote(&output.to_string_lossy())
+        );
+        let script = super::private_cli_script(
+            &directory,
+            &command,
+            &[("HTTP_PROXY".into(), payload.into())],
+            &super::TerminalKind::Shell,
+        )
+        .unwrap();
+        assert!(!script.command.contains(payload));
+        assert_eq!(
+            std::fs::metadata(&script.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(std::process::Command::new("sh")
+            .args(["-c", &script.command])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(std::fs::read_to_string(output).unwrap(), payload);
+        assert!(!script.path.exists());
+        assert!(!root.path().join("SHOULD_NOT_EXIST").exists());
+    }
+
     use super::*;
     use codex_companion_core::{
         default_refresh_interval_seconds, ConfigStore, HealthStatusKind, ProviderAccountInfo,
@@ -1716,7 +2209,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_launch_preview_detects_stale_session_provider() {
+    fn relay_launch_preview_leaves_legacy_jsonl_for_manual_repair() {
         let temp = tempfile::tempdir().expect("tempdir");
         let sessions = temp.path().join("sessions");
         fs::create_dir_all(&sessions).expect("sessions");
@@ -1726,7 +2219,7 @@ mod tests {
         )
         .expect("session");
 
-        assert!(repair_preview_requires_client_restart(
+        assert!(!repair_preview_requires_client_restart(
             temp.path(),
             COMPANION_PROVIDER_ID.to_string(),
         ));
@@ -2303,6 +2796,7 @@ mod tests {
     #[test]
     fn cli_command_quotes_working_directory_and_resume_session_id() {
         let request = CliLaunchRequest {
+            codex_dir: None,
             working_directory: PathBuf::from("/tmp/Client's project"),
             fallback_working_directories: Vec::new(),
             terminal: TerminalKind::Shell,
@@ -2319,6 +2813,7 @@ mod tests {
     #[test]
     fn cli_command_ignores_an_empty_resume_session_id() {
         let request = CliLaunchRequest {
+            codex_dir: None,
             working_directory: PathBuf::from("/tmp/project with spaces"),
             fallback_working_directories: Vec::new(),
             terminal: TerminalKind::Shell,
@@ -2337,6 +2832,7 @@ mod tests {
         let fallback = temp.path().join("fallback");
         std::fs::create_dir_all(&fallback).expect("fallback directory");
         let request = CliLaunchRequest {
+            codex_dir: None,
             working_directory: temp.path().join("missing"),
             fallback_working_directories: vec![temp.path().join("also-missing"), fallback.clone()],
             terminal: TerminalKind::Shell,
@@ -2346,6 +2842,47 @@ mod tests {
         assert_eq!(
             resolve_working_directory(&request).expect("resolved"),
             fallback
+        );
+    }
+}
+
+fn append_model_settings_warnings(
+    status: &mut CodexInstallStatus,
+    report: &codex_companion_state::CodexSettingsApplyReport,
+) {
+    for warning in &report.warnings {
+        status.message.push_str("；");
+        status.message.push_str(warning);
+    }
+}
+
+fn launch_proxy_fingerprint(environment: &[(String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(environment).unwrap_or_default())
+    )
+}
+fn launch_proxy_changed(
+    store: &codex_companion_core::ConfigStore,
+    environment: &[(String, String)],
+) -> bool {
+    let path = store.data_dir().join("last-client-proxy-fingerprint");
+    match fs::read_to_string(path) {
+        Ok(previous) => previous != launch_proxy_fingerprint(environment),
+        Err(_) => codex_companion_core::runtime_preferences::read(store)
+            .is_ok_and(|p| !p.account_proxies.is_empty()),
+    }
+}
+fn record_launch_proxy(
+    store: &codex_companion_core::ConfigStore,
+    environment: &[(String, String)],
+    launch: CodexProcessLaunch,
+) {
+    if launch.succeeded || matches!(launch.action, CodexProcessAction::None) {
+        let _ = codex_companion_core::atomic_write_private_file(
+            &store.data_dir().join("last-client-proxy-fingerprint"),
+            launch_proxy_fingerprint(environment).as_bytes(),
         );
     }
 }

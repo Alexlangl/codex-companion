@@ -20,6 +20,8 @@ struct ProxyConfig {
     all: Option<String>,
     exceptions: Vec<String>,
     exclude_simple_hostnames: bool,
+    #[cfg(target_os = "macos")]
+    pac: Option<String>,
 }
 
 /// HTTP and Responses WebSocket traffic share proxy discovery and bypass rules.
@@ -31,6 +33,56 @@ pub fn http_client_builder() -> ClientBuilder {
 /// launchers which may not inherit the Companion process environment.
 pub fn desktop_proxy_environment() -> Vec<(String, String)> {
     effective_proxy_config().environment()
+}
+
+fn policy_config(policy: &crate::runtime_preferences::AccountProxy) -> crate::Result<ProxyConfig> {
+    use crate::runtime_preferences::AccountProxy;
+    Ok(match policy {
+        AccountProxy::Inherit => effective_proxy_config(),
+        AccountProxy::Direct => ProxyConfig::default(),
+        AccountProxy::Url { url, bypass } => {
+            reqwest::Proxy::all(url)
+                .map_err(|_| crate::CompanionError::InvalidConfig("代理 URL 无效".into()))?;
+            let mut config = read_system_proxy();
+            #[cfg(target_os = "macos")]
+            {
+                config.pac = None;
+            }
+            config.http = Some(url.clone());
+            config.https = Some(url.clone());
+            config.all = Some(url.clone());
+            config.exceptions.extend(bypass.clone());
+            config
+        }
+    })
+}
+pub(crate) fn provider_builder(
+    policy: &crate::runtime_preferences::AccountProxy,
+) -> crate::Result<ClientBuilder> {
+    Ok(apply_proxy_config(
+        reqwest::Client::builder(),
+        policy_config(policy)?,
+    ))
+}
+pub(crate) fn provider_proxy(
+    policy: &crate::runtime_preferences::AccountProxy,
+    url: &url::Url,
+) -> crate::Result<Option<String>> {
+    Ok(policy_config(policy)?.proxy_for(url))
+}
+pub(crate) fn provider_environment(
+    policy: &crate::runtime_preferences::AccountProxy,
+) -> crate::Result<Vec<(String, String)>> {
+    let mut environment = policy_config(policy)?.environment();
+    if matches!(policy, crate::runtime_preferences::AccountProxy::Inherit) {
+        return Ok(environment);
+    }
+    for key in PROXY_KEYS.into_iter().flat_map(|(a, b)| [a, b]) {
+        if !environment.iter().any(|(present, _)| present == key) {
+            environment.push((key.into(), String::new()));
+        }
+    }
+    Ok(environment)
 }
 
 fn effective_proxy_config() -> ProxyConfig {
@@ -94,6 +146,12 @@ impl ProxyConfig {
             &self.exceptions,
         ) {
             return None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pac) = &self.pac {
+            // An unavailable configured PAC must not silently bypass the proxy.
+            return macos::resolve_pac(pac, url)
+                .unwrap_or_else(|_| Some("http://127.0.0.1:9".into()));
         }
         match url.scheme() {
             "http" | "ws" => self.http.as_ref().or(self.all.as_ref()).cloned(),

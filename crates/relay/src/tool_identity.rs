@@ -300,10 +300,60 @@ impl ToolIdentity {
 struct CallFields {
     items: BTreeMap<String, Value>,
     indices: BTreeMap<u64, String>,
+    arguments: BTreeMap<String, (String, Option<u64>)>,
+    argument_bytes: usize,
+    discarded_arguments: BTreeSet<String>,
 }
 impl CallFields {
     fn restore(&mut self, value: &mut Value) -> bool {
         match value["type"].as_str() {
+            Some("response.function_call_arguments.delta") => {
+                let id = self.argument_id(value);
+                if let (Some(id), Some(delta)) = (id, value["delta"].as_str()) {
+                    if self.discarded_arguments.contains(&id) {
+                        return false;
+                    }
+                    let sequence = value["sequence_number"].as_u64();
+                    let entry = self.arguments.entry(id.clone()).or_default();
+                    if sequence
+                        .zip(entry.1)
+                        .is_some_and(|(next, previous)| next <= previous)
+                    {
+                        return false;
+                    }
+                    if self.argument_bytes.saturating_add(delta.len()) > 4 * 1024 * 1024 {
+                        self.argument_bytes = self.argument_bytes.saturating_sub(entry.0.len());
+                        self.arguments.remove(&id);
+                        self.discarded_arguments.insert(id);
+                        return false;
+                    }
+                    entry.0.push_str(delta);
+                    entry.1 = sequence.or(entry.1);
+                    self.argument_bytes += delta.len();
+                }
+                false
+            }
+            Some("response.function_call_arguments.done") => {
+                let id = self.argument_id(value);
+                if let (Some(id), Some(text)) =
+                    (&id, value["arguments"].as_str().filter(|s| !s.is_empty()))
+                {
+                    if let Some((old, _)) = self.arguments.remove(id) {
+                        self.argument_bytes = self.argument_bytes.saturating_sub(old.len());
+                    }
+                    if self.argument_bytes.saturating_add(text.len()) <= 4 * 1024 * 1024
+                        && serde_json::from_str::<Value>(text).is_ok()
+                    {
+                        self.arguments.insert(id.clone(), (text.into(), None));
+                        self.argument_bytes += text.len();
+                    } else {
+                        self.discarded_arguments.insert(id.clone());
+                    }
+                    return false;
+                }
+                id.as_deref()
+                    .is_some_and(|id| self.restore_arguments(value, id))
+            }
             Some("response.output_item.added" | "response.output_item.done") => {
                 let added = value["type"] == "response.output_item.added";
                 let index = value["output_index"].as_u64();
@@ -315,6 +365,39 @@ impl CallFields {
             _ if value["object"] == "response" => self.response(value),
             _ => false,
         }
+    }
+    fn argument_id(&self, value: &Value) -> Option<String> {
+        let id = value["item_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                value["output_index"]
+                    .as_u64()
+                    .and_then(|i| self.indices.get(&i).cloned())
+            })?;
+        (self
+            .items
+            .get(&id)
+            .is_some_and(|v| v["type"] == "function_call"))
+        .then_some(id)
+    }
+    fn restore_arguments(&self, value: &mut Value, id: &str) -> bool {
+        if !value
+            .get("arguments")
+            .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+        {
+            return false;
+        }
+        let Some((text, _)) = self.arguments.get(id) else {
+            return false;
+        };
+        // A truncated or malformed delta is not a usable tool invocation.
+        if serde_json::from_str::<Value>(text).is_err() {
+            return false;
+        }
+        value["arguments"] = json!(text);
+        true
     }
     fn response(&mut self, value: &mut Value) -> bool {
         let mut changed = false;
@@ -386,6 +469,11 @@ impl CallFields {
                 }
             }
         }
+        if item["type"] == "function_call" {
+            if let Some(key) = key {
+                changed |= self.restore_arguments(item, key);
+            }
+        }
         changed
     }
 }
@@ -393,6 +481,27 @@ impl CallFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_tool_done_recovers_only_complete_matching_arguments() {
+        let identity =
+            ToolIdentity::from_request(br#"{"tools":[{"type":"function","name":"read"}]}"#);
+        identity.restore(&mut json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"read","arguments":""}}));
+        for (sequence, delta) in [(1, "{\"path\":"), (1, "duplicate"), (2, "\"test\"}")] {
+            identity.restore(&mut json!({"type":"response.function_call_arguments.delta","item_id":"i","sequence_number":sequence,"delta":delta}));
+        }
+        let mut done =
+            json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":""});
+        assert!(identity.restore(&mut done));
+        assert_eq!(done["arguments"], "{\"path\":\"test\"}");
+        let mut other = json!({"type":"response.function_call_arguments.done","item_id":"other","arguments":""});
+        assert!(!identity.restore(&mut other));
+        let mut authoritative = json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":"{\"path\":\"final\"}"});
+        assert!(!identity.restore(&mut authoritative));
+        let mut terminal = json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i","arguments":""}});
+        assert!(identity.restore(&mut terminal));
+        assert_eq!(terminal["item"]["arguments"], "{\"path\":\"final\"}");
+    }
 
     #[test]
     fn fills_missing_terminal_tool_fields_without_crossing_call_identities() {

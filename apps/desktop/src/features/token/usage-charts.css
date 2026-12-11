@@ -1,0 +1,14 @@
+.usage-charts { min-width: 0; margin-block: 24px; }
+.usage-heatmap { display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 6px; list-style: none; padding: 0; margin-block: 16px 24px; }
+.usage-heatmap-day { border: 1px solid var(--border, #b2bac3); border-radius: 6px; background: var(--surface, #f5f7fa); }
+.usage-heatmap-day button { border: 0; background: transparent; color: inherit; padding: 8px 4px; width: 100%; cursor: pointer; font: inherit; text-align: center; }
+.usage-heatmap-day span, .usage-heatmap-day strong { display: block; font-size: 11px; line-height: 1.6; }
+.usage-heatmap-level-1 { background: #e6f1ff; color: #174473; }
+.usage-heatmap-level-2 { background: #bedaff; color: #123b69; }
+.usage-heatmap-level-3 { background: #37669c; color: #fff; }
+.usage-heatmap-level-4 { background: #24568d; color: #fff; }
+.usage-sort-button, .usage-table-link { border: 0; padding: 6px 2px; background: transparent; color: inherit; font: inherit; text-align: inherit; cursor: pointer; }
+.usage-table-link { text-decoration: underline; text-underline-offset: 3px; }
+.usage-heatmap button:focus-visible, .usage-sort-button:focus-visible, .usage-table-link:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 3px; }
+.usage-sort-button { min-height: 36px; }
+.usage-turn-metrics { display: block; margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }

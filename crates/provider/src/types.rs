@@ -74,6 +74,8 @@ pub struct ApiKeyProviderUpdate {
     pub kind: ProviderKind,
     pub base_url: String,
     #[serde(default)]
+    pub azure_api_key: Option<bool>,
+    #[serde(default)]
     pub websocket_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,

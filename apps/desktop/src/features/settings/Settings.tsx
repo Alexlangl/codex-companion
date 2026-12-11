@@ -50,11 +50,22 @@ const TERMINAL_OPTIONS = [
   { value: "auto", label: "自动选择" },
   { value: "terminal", label: "Terminal (macOS)" },
   { value: "i_term2", label: "iTerm2 (macOS)" },
+  { value: "ghostty", label: "Ghostty (macOS / Linux)" },
+  { value: "oxide_term", label: "OxideTerm 2.3.2+ (macOS)" },
+  { value: "wez_term", label: "WezTerm (macOS / Linux)" },
   { value: "windows_terminal", label: "Windows Terminal" },
   { value: "power_shell", label: "Windows PowerShell" },
   { value: "pwsh", label: "PowerShell 7" },
   { value: "cmd", label: "Command Prompt" },
   { value: "shell", label: "Linux 终端" },
+  { value: "gnome_terminal", label: "GNOME Terminal (Linux)" },
+  { value: "gnome_console", label: "GNOME Console (Linux)" },
+  { value: "konsole", label: "Konsole (Linux)" },
+  { value: "xfce_terminal", label: "Xfce Terminal (Linux)" },
+  { value: "ptyxis", label: "Ptyxis (Linux)" },
+  { value: "terminator", label: "Terminator (Linux)" },
+  { value: "foot", label: "foot (Linux)" },
+  { value: "xdg_terminal", label: "系统终端 xdg-terminal-exec (Linux)" },
 ] as const satisfies ReadonlyArray<{ value: TerminalKind; label: string }>;
 
 const TOKEN_REFRESH_OPTIONS = [
@@ -172,6 +183,7 @@ export function Settings(props: SettingsProps) {
     setCliMessage("");
     try {
       const outcome = await launchCli({
+        codexDir: status.codex.codexDir,
         workingDirectory: workingDirectory.trim(),
         terminal,
       });

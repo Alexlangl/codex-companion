@@ -22,6 +22,7 @@ const MAX_LOG_ERROR_LEN: usize = 800;
 #[derive(Debug, Clone)]
 pub struct ApiServiceStore {
     path: PathBuf,
+    config_store: ConfigStore,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,11 @@ impl ApiServiceStore {
     pub fn from_config_store(store: &ConfigStore) -> Self {
         Self {
             path: store.data_dir().join("relay").join("api-service.sqlite3"),
+            config_store: store.clone(),
         }
+    }
+    pub(crate) fn config_store(&self) -> &ConfigStore {
+        &self.config_store
     }
 
     pub fn initialize(&self) -> Result<()> {
@@ -604,6 +609,11 @@ impl ApiServiceStore {
     }
 
     pub fn record_request_attempt_start(&self, input: RequestAttemptStart<'_>) -> Result<()> {
+        let _ = codex_companion_core::record_request_billing_start(
+            &self.config_store.data_dir(),
+            input.request_id,
+            input.provider_id,
+        );
         let connection = self.connection()?;
         connection
             .execute(
@@ -717,6 +727,29 @@ impl ApiServiceStore {
             )
             .map_err(database_error)?;
         Ok(())
+    }
+
+    pub(crate) fn record_billing_terminal(&self, request_id: &str, provider_id: &str) {
+        let Ok(connection) = self.connection() else {
+            return;
+        };
+        let metadata = connection.query_row(
+            "SELECT started_at,first_response_ms FROM api_requests WHERE request_id=?1",
+            [request_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<u64>>(1)?)),
+        );
+        if let Ok((started, first)) = metadata {
+            let duration = DateTime::parse_from_rfc3339(&started).ok().and_then(|v| {
+                u64::try_from(Utc::now().signed_duration_since(v).num_milliseconds()).ok()
+            });
+            let _ = codex_companion_core::record_request_billing_finish(
+                &self.config_store.data_dir(),
+                request_id,
+                provider_id,
+                first,
+                duration,
+            );
+        }
     }
 
     pub fn list_requests(&self, limit: usize) -> Result<Vec<ApiRequestLog>> {
@@ -1019,6 +1052,12 @@ impl ApiServiceStore {
             std::fs::create_dir_all(parent).map_err(|source| CompanionError::io(parent, source))?;
         }
         let connection = Connection::open(&self.path).map_err(database_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| CompanionError::io(&self.path, e))?;
+        }
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(database_error)?;
@@ -1639,6 +1678,7 @@ mod tests {
 
         let reopened = ApiServiceStore {
             path: store.path.clone(),
+            config_store: store.config_store.clone(),
         };
         let snapshot = reopened.snapshot(10).expect("snapshot");
         let client = &snapshot.clients[0];
@@ -1692,6 +1732,7 @@ mod tests {
             .expect("store");
         let reopened = ApiServiceStore {
             path: store.path.clone(),
+            config_store: store.config_store.clone(),
         };
         let (stored_messages, stored_tools) = reopened
             .load_chat_history("provider-a", "resp-a")

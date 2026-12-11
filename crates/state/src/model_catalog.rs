@@ -35,7 +35,7 @@ pub(crate) fn normalized_model_slugs(
         .chain(requested.iter().map(String::as_str))
     {
         let model = model.trim();
-        if !model.starts_with("gpt-") || !seen.insert(model.to_string()) {
+        if !codex_companion_core::is_gpt_text_model(model) || !seen.insert(model.to_string()) {
             continue;
         }
         models.push(model.to_string());
@@ -98,7 +98,7 @@ pub(crate) fn build_model_catalog(codex_dir: &Path, model_slugs: &[String]) -> R
     Ok(text)
 }
 
-fn load_cached_models(codex_dir: &Path) -> Vec<Value> {
+pub(crate) fn load_cached_models(codex_dir: &Path) -> Vec<Value> {
     let path = codex_dir.join(MODELS_CACHE_FILENAME);
     let Ok(metadata) = fs::metadata(&path) else {
         return Vec::new();

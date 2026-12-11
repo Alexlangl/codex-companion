@@ -1,0 +1,7 @@
+.session-content-actions { display:flex; flex-wrap:wrap; gap:.5rem; margin-block:.75rem; }
+.session-timeline { display:grid; gap:1rem; padding-inline-start:1.5rem; }
+.session-timeline details { min-width:0; }
+.session-timeline summary { cursor:pointer; padding:.5rem 0; }
+.session-timeline pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; max-width:100%; }
+.session-timeline li { min-width:0; }
+.table-scroll { max-width:100%; overflow:auto; }

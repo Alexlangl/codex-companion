@@ -116,6 +116,17 @@ pub enum TerminalKind {
     WindowsTerminal,
     Cmd,
     Shell,
+    Ghostty,
+    OxideTerm,
+    GnomeTerminal,
+    Konsole,
+    XfceTerminal,
+    Ptyxis,
+    GnomeConsole,
+    Terminator,
+    WezTerm,
+    Foot,
+    XdgTerminal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,7 +194,10 @@ pub struct AccountProtection {
 #[serde(default, rename_all = "camelCase")]
 pub struct AccountPolicy {
     pub excluded_models: Vec<String>,
+    pub service_tier: Option<String>,
     pub quota_reserve: Option<QuotaReserve>,
+    pub max_concurrency: Option<u16>,
+    pub manual_quota_refresh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,11 +226,20 @@ impl Default for RelayConfig {
 
 impl RelayConfig {
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}/v1", self.host, self.port)
+        format!("http://{}/v1", self.bind_addr())
     }
 
     pub fn bind_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
     }
 }
 
@@ -261,6 +284,8 @@ pub fn default_usage_query_timeout_seconds() -> u64 {
 pub enum ProviderUsageQueryTemplate {
     General,
     NewApi,
+    #[serde(rename = "api88")]
+    Api88,
     OpenRouter,
     Custom,
 }
@@ -288,6 +313,10 @@ pub struct ProviderAccountInfo {
     pub quota_reset_at: Option<String>,
     #[serde(default)]
     pub quota_windows: Vec<ProviderQuotaWindow>,
+    #[serde(default)]
+    pub model_quota_windows: BTreeMap<String, Vec<ProviderQuotaWindow>>,
+    #[serde(default)]
+    pub quota_updated_at: BTreeMap<String, String>,
     pub usage_total: Option<f64>,
     pub usage_used: Option<f64>,
     pub usage_available: Option<f64>,
@@ -807,6 +836,10 @@ pub struct TokenUsageSummary {
     pub by_day: Vec<TokenUsageBucket>,
     pub by_model: Vec<TokenUsageBucket>,
     pub by_provider: Vec<TokenUsageBucket>,
+    #[serde(default)]
+    pub by_day_provider: Vec<TokenUsageDailyProvider>,
+    #[serde(default)]
+    pub by_day_hour: Vec<TokenUsageDailyHour>,
     pub recent_events: Vec<TokenUsageEvent>,
 }
 
@@ -817,6 +850,8 @@ pub fn default_token_usage_refresh_interval_seconds() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliLaunchRequest {
+    #[serde(default)]
+    pub codex_dir: Option<PathBuf>,
     pub working_directory: PathBuf,
     #[serde(default)]
     pub fallback_working_directories: Vec<PathBuf>,
@@ -848,6 +883,8 @@ pub struct DiagnosticInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageBucket {
+    #[serde(default)]
+    pub first_response_median_ms: Option<u64>,
     pub key: String,
     pub events: usize,
     pub input_tokens: u64,
@@ -894,6 +931,14 @@ pub enum TokenUsagePricingSource {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsageEvent {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub cost_multiplier: Option<String>,
+    #[serde(default)]
+    pub first_response_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
     pub event_id: Option<String>,
     pub timestamp: Option<String>,
     pub session_id: Option<String>,
@@ -907,6 +952,22 @@ pub struct TokenUsageEvent {
     pub cost: Option<TokenCostBreakdown>,
     pub pricing_model: Option<String>,
     pub pricing_source: Option<TokenUsagePricingSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageDailyProvider {
+    pub day: String,
+    pub provider_id: String,
+    pub usage: TokenUsageBucket,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsageDailyHour {
+    pub day: String,
+    pub hour: u32,
+    pub usage: TokenUsageBucket,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

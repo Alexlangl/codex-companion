@@ -1,0 +1,18 @@
+.codex-tools { display: grid; gap: 20px; min-width: 0; }
+.codex-tools[hidden] { display: none; }
+.codex-tools p, .codex-tools code, .codex-tools h3, .codex-tools dd { overflow-wrap: anywhere; }
+.tools-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 12px; }
+.tools-actions [aria-current="page"] { outline: 2px solid currentColor; outline-offset: 2px; }
+.tools-form { display: grid; gap: 12px; margin-block: 16px 24px; }
+.tools-form .button { justify-self: start; }
+.tools-list { list-style: none; padding: 0; display: grid; gap: 12px; }
+.tools-list > li, .tools-repository { border: 1px solid var(--border, #68717e); border-radius: 12px; padding: 16px; min-width: 0; }
+.tools-list h3, .tools-list h4 { margin-block: 0 8px; }
+.tools-list p { margin-block: 8px; }
+.codex-tools textarea { width: 100%; max-width: 100%; min-width: 0; resize: vertical; font-family: ui-monospace, monospace; }
+.codex-tools input { min-width: 0; max-width: 100%; }
+.codex-tools :is(button, input, textarea):focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+.tools-error { color: var(--danger, #b42318); white-space: pre-wrap; }
+.tools-status { min-height: 12px; }
+.tools-preview pre { overflow: auto; max-height: 400px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.codex-tools dd { margin-inline-start: 0; margin-block-end: 12px; }

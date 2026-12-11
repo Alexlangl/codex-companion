@@ -12,10 +12,11 @@ use codex_companion_core::{
 };
 use codex_companion_health::{classify_failure, mark_failure, FailureClassification};
 use codex_companion_provider::{
-    ensure_agent_identity_authorization, ensure_codex_auth_snapshot_with_status_detailed,
-    is_agent_identity_task_invalid, provider_uses_agent_identity, provider_uses_codex_oauth,
-    redact_agent_identity_body, refresh_codex_auth_snapshot_after_unauthorized_detailed,
-    resolve_auth_token, CodexOAuthError,
+    ensure_agent_identity_authorization,
+    ensure_codex_auth_snapshot_with_status_detailed_with_client, is_agent_identity_task_invalid,
+    provider_uses_agent_identity, provider_uses_codex_oauth, redact_agent_identity_body,
+    refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client, resolve_auth_token,
+    CodexOAuthError,
 };
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use serde_json::{json, Value};
@@ -166,6 +167,31 @@ impl UpstreamResponse {
         }
         if codex_catalog {
             crate::model_catalog::adapt_codex_model_catalog(&mut value);
+            if let Some(models) = value.get_mut("models").and_then(Value::as_array_mut) {
+                for entry in models {
+                    if provider.kind != ProviderKind::OfficialCodex {
+                        entry["use_responses_lite"] = json!(false);
+                    }
+                    let Some(model) = entry["slug"].as_str() else {
+                        continue;
+                    };
+                    if let Some(preferences) = codex_companion_core::load_model_preferences(
+                        api_service.config_store(),
+                        &provider.id,
+                        model,
+                    )
+                    .map_err(|e| e.to_string())?
+                    {
+                        let native = entry.clone();
+                        codex_companion_core::apply_codex_model_preferences(
+                            entry,
+                            &preferences,
+                            !provider_endpoint_is_chat_completions(&provider.base_url),
+                            Some(&native),
+                        );
+                    }
+                }
+            }
         }
         self.buffered_body = Some(Bytes::from(value.to_string()));
         self.headers.remove(header::CONTENT_LENGTH);
@@ -260,6 +286,20 @@ impl UpstreamResponse {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn observe_quota(
+        &self,
+        store: &codex_companion_core::ConfigStore,
+        provider: &ProviderConfig,
+    ) {
+        if let Some(value) =
+            codex_companion_core::quota_observation::QuotaObservation::from_headers(&self.headers)
+        {
+            let _ = codex_companion_core::quota_observation::record_observation(
+                store, provider, &value,
+            );
+        }
     }
 
     pub(crate) fn public_error_headers(&self) -> HeaderMap {
@@ -861,6 +901,7 @@ impl<'a> UpstreamRequest<'a> {
 #[derive(Clone, Copy)]
 struct UpstreamRequestHeaders<'a> {
     official_codex: bool,
+    azure_api_key: bool,
     authorization: Option<&'a str>,
     chatgpt_account_id: Option<&'a str>,
     session_identity: Option<&'a str>,
@@ -984,16 +1025,37 @@ async fn send_upstream_raw(
         if upstream != expected {
             return Err("ChatGPT 套餐不允许覆盖公共 API 地址".to_string().into());
         }
-        plan_client = codex_companion_core::http_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| "无法创建 ChatGPT 套餐请求客户端".to_string())?;
+        plan_client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+            api_service.config_store(),
+            &provider.id,
+        )
+        .map_err(|e| e.to_string())?
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "无法创建 ChatGPT 套餐请求客户端".to_string())?;
         &plan_client
     } else {
         client
     };
     let mut mapped_headers = headers.clone();
+    let body = if method == Method::POST && is_responses_generation_url(uri.path()) {
+        if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
+            crate::model_preferences::apply(
+                api_service.config_store(),
+                provider,
+                &mut mapped_headers,
+                &mut value,
+                false,
+            )?;
+            Bytes::from(value.to_string())
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+
     crate::session_identity::headers(provider, &mut mapped_headers, map_session_ids);
     let headers = &mapped_headers;
     let body = if method == Method::POST && map_session_ids {
@@ -1039,7 +1101,10 @@ async fn send_upstream_raw(
     if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider) {
         authorization = Some(format!(
             "Bearer {}",
-            codex_companion_provider::chatgpt_plan::ensure_plan_access(provider).await?
+            codex_companion_provider::chatgpt_plan::ensure_plan_access_with_client(
+                provider, client
+            )
+            .await?
         ));
     } else if provider.kind == ProviderKind::OfficialCodex {
         chatgpt_account_id = provider
@@ -1055,9 +1120,10 @@ async fn send_upstream_raw(
             authorization = Some(auth.header);
         } else if provider_uses_codex_oauth(provider) {
             official_oauth = true;
-            let (auth, _) = ensure_codex_auth_snapshot_with_status_detailed(provider)
-                .await
-                .map_err(UpstreamRequestError::oauth)?;
+            let (auth, _) =
+                ensure_codex_auth_snapshot_with_status_detailed_with_client(provider, client)
+                    .await
+                    .map_err(UpstreamRequestError::oauth)?;
             chatgpt_account_id = auth.account_id.or(chatgpt_account_id);
             authorization = Some(format!("Bearer {}", auth.access_token));
         } else {
@@ -1165,6 +1231,29 @@ async fn send_upstream_raw(
         } else {
             (body, ChatToolContext::default(), Vec::new())
         };
+    let body = if transform == ResponseTransform::ChatCompletionsToResponses {
+        if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
+            if let Some(model) = value["model"].as_str() {
+                if let Some(preferences) = codex_companion_core::load_model_preferences(
+                    api_service.config_store(),
+                    &provider.id,
+                    model,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    codex_companion_core::apply_codex_chat_reasoning_field(
+                        &mut value,
+                        &preferences,
+                    );
+                }
+            }
+            Bytes::from(value.to_string())
+        } else {
+            body
+        }
+    } else {
+        body
+    };
     let mut response = build_upstream_request(
         client,
         &reqwest_method,
@@ -1172,6 +1261,7 @@ async fn send_upstream_raw(
         headers,
         UpstreamRequestHeaders {
             official_codex: provider.kind == ProviderKind::OfficialCodex,
+            azure_api_key: codex_companion_core::provider_uses_azure_api_key(provider),
             authorization: authorization.as_deref(),
             chatgpt_account_id: chatgpt_account_id.as_deref(),
             session_identity: session_identity.as_deref(),
@@ -1201,6 +1291,7 @@ async fn send_upstream_raw(
                 headers,
                 UpstreamRequestHeaders {
                     official_codex: true,
+                    azure_api_key: false,
                     authorization: Some(&auth.header),
                     chatgpt_account_id: chatgpt_account_id.as_deref(),
                     session_identity: session_identity.as_deref(),
@@ -1241,9 +1332,10 @@ async fn send_upstream_raw(
             .filter(|value| !value.is_empty());
 
         if let Some(failed_access_token) = failed_access_token {
-            match refresh_codex_auth_snapshot_after_unauthorized_detailed(
+            match refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client(
                 provider,
                 failed_access_token,
+                client,
             )
             .await
             {
@@ -1258,6 +1350,7 @@ async fn send_upstream_raw(
                         headers,
                         UpstreamRequestHeaders {
                             official_codex: true,
+                            azure_api_key: false,
                             authorization: authorization.as_deref(),
                             chatgpt_account_id: chatgpt_account_id.as_deref(),
                             session_identity: session_identity.as_deref(),
@@ -1520,6 +1613,7 @@ fn build_upstream_request(
 ) -> reqwest::RequestBuilder {
     let UpstreamRequestHeaders {
         official_codex,
+        azure_api_key,
         authorization,
         chatgpt_account_id,
         session_identity,
@@ -1527,11 +1621,11 @@ fn build_upstream_request(
     let mut request = client.request(method.clone(), upstream);
     for (name, value) in headers {
         // Accept-Encoding 必须剥掉：relay 未启用响应解压，压缩响应会破坏 SSE 预检和协议转换。
-        // x-api-key 是 relay 自己的 client 密钥，不能泄露给上游。
+        // 入站 API 密钥属于客户端，不能泄露给上游或覆盖所选账号。
         if matches!(
             *name,
             header::HOST | header::AUTHORIZATION | header::CONTENT_LENGTH | header::ACCEPT_ENCODING
-        ) || name.as_str() == "x-api-key"
+        ) || matches!(name.as_str(), "x-api-key" | "api-key")
             || (!official_codex && name.as_str() == CODEX_RESPONSES_LITE_HEADER)
             || (official_codex
                 && matches!(
@@ -1544,7 +1638,16 @@ fn build_upstream_request(
         request = request.header(name, value);
     }
     if let Some(authorization) = authorization {
-        request = request.header(header::AUTHORIZATION, authorization);
+        request = if azure_api_key {
+            request.header(
+                "api-key",
+                authorization
+                    .strip_prefix("Bearer ")
+                    .unwrap_or(authorization),
+            )
+        } else {
+            request.header(header::AUTHORIZATION, authorization)
+        };
     }
     if let Some(account_id) = chatgpt_account_id {
         request = request.header("ChatGPT-Account-Id", account_id);
@@ -5899,6 +6002,7 @@ mod tests {
         );
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
         headers.insert("x-api-key", HeaderValue::from_static("relay-client-secret"));
+        headers.insert("api-key", HeaderValue::from_static("untrusted-client-key"));
         headers.insert("x-session-id", HeaderValue::from_static("thread-1"));
 
         let request = build_upstream_request(
@@ -5908,6 +6012,7 @@ mod tests {
             &headers,
             UpstreamRequestHeaders {
                 official_codex: false,
+                azure_api_key: false,
                 authorization: Some("Bearer upstream-token"),
                 chatgpt_account_id: None,
                 session_identity: None,
@@ -5921,6 +6026,7 @@ mod tests {
         // 协议转换读到的是压缩字节流(乱码)。
         assert!(!sent.contains_key(header::ACCEPT_ENCODING));
         assert!(!sent.contains_key("x-api-key"));
+        assert!(!sent.contains_key("api-key"));
         assert!(!sent.contains_key(header::HOST));
         assert!(!sent.contains_key(header::CONTENT_LENGTH));
         assert_eq!(
@@ -5933,6 +6039,37 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("thread-1")
         );
+    }
+
+    #[test]
+    fn azure_request_replaces_client_keys_without_bearer_authorization() {
+        let client = reqwest::Client::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer relay-client-key"),
+        );
+        headers.insert("api-key", HeaderValue::from_static("untrusted-client-key"));
+        headers.insert("x-api-key", HeaderValue::from_static("relay-client-key"));
+        let request = build_upstream_request(
+            &client,
+            &reqwest::Method::POST,
+            "https://fixture.openai.azure.com/openai/v1/responses",
+            &headers,
+            UpstreamRequestHeaders {
+                official_codex: false,
+                azure_api_key: true,
+                authorization: Some("Bearer azure-resource-key"),
+                chatgpt_account_id: None,
+                session_identity: None,
+            },
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.headers()["api-key"], "azure-resource-key");
+        assert_eq!(request.headers().get_all("api-key").iter().count(), 1);
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert!(!request.headers().contains_key("x-api-key"));
     }
 
     #[test]
@@ -5949,6 +6086,7 @@ mod tests {
             &headers,
             UpstreamRequestHeaders {
                 official_codex: true,
+                azure_api_key: false,
                 authorization: Some("Bearer upstream-token"),
                 chatgpt_account_id: None,
                 session_identity: None,
@@ -5983,6 +6121,7 @@ mod tests {
             &HeaderMap::new(),
             UpstreamRequestHeaders {
                 official_codex: true,
+                azure_api_key: false,
                 authorization: Some("Bearer upstream-token"),
                 chatgpt_account_id: None,
                 session_identity: None,
@@ -6147,6 +6286,7 @@ mod tests {
                 &headers,
                 UpstreamRequestHeaders {
                     official_codex,
+                    azure_api_key: false,
                     authorization: None,
                     chatgpt_account_id: None,
                     session_identity: None,

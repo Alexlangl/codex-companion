@@ -99,6 +99,13 @@ impl WebSocketRequestAudit {
         }
     }
 
+    pub(crate) fn first_response(&self) {
+        let _ = self
+            .state
+            .api_service
+            .record_first_response(&self.id, elapsed_ms(self.started));
+    }
+
     pub(crate) fn attempt(&mut self, provider: &str, reason: &str) {
         if self.attempt_started.is_some() {
             self.fail(None, "WebSocket 上游重新连接");

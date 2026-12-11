@@ -1,3 +1,4 @@
+import { GptProviderPresetPicker, AzureProviderFields } from "./GptProviderPresetPicker";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Select from "@radix-ui/react-select";
 import * as Tabs from "@radix-ui/react-tabs";
@@ -347,6 +348,7 @@ export function Providers({
         providerName: input.providerName,
         kind: input.kind,
         baseUrl: input.baseUrl,
+        azureApiKey: input.azureApiKey,
         websocketUrl: input.websocketUrl || null,
         apiKey: input.apiKey || null,
         envVar: input.envVar || null,
@@ -874,6 +876,7 @@ function ApiKeyEditForm({
             required
           />
         </Field>
+        <AzureProviderFields form={form} onChange={update} editing />
         <Field label="Responses WebSocket（可选）">
           <input
             value={form.websocketUrl}
@@ -935,6 +938,9 @@ function apiKeyFormFromProvider(provider: ProviderConfig): ApiKeyForm {
     providerName: provider.name,
     kind: isApiKeyProvider(provider) ? provider.kind : "openai_compatible",
     baseUrl: provider.baseUrl,
+    model: Object.keys(provider.modelMap)[0] ?? "",
+    azureApiKey: provider.account?.authMode === "azure_api_key",
+    azureDeployment: Object.values(provider.modelMap)[0] ?? "",
     websocketUrl: provider.websocketUrl ?? "",
     apiKey: "",
     envVar: authRef.startsWith("env:") ? authRef.slice("env:".length) : "",
@@ -999,7 +1005,7 @@ function validateUsageQueryForm(
   canReuseNewApiCredentials: boolean,
 ): string | null {
   if (!form.usageQueryEnabled) return null;
-  if (!form.usageQueryScript.trim()) return "余额查询脚本不能为空。";
+  if (form.usageQueryTemplate !== "api88" && !form.usageQueryScript.trim()) return "余额查询脚本不能为空。";
   if (
     form.usageQueryTemplate === "new_api" &&
     !canReuseNewApiCredentials &&
@@ -1567,6 +1573,7 @@ function ProviderAddTabs({
             isEditing={false}
             update={updateApiKeyForm}
           >
+            <GptProviderPresetPicker form={apiKeyForm} onChange={updateApiKeyForm} disabled={disabled} />
             <div className="form-grid">
               <Field label="供应商名称">
                 <input value={apiKeyForm.providerName} onChange={(event) => updateApiKeyForm({ ...apiKeyForm, providerName: event.target.value })} placeholder="OpenRouter" required />
@@ -1596,6 +1603,7 @@ function ProviderAddTabs({
                 required
               />
             </Field>
+            <AzureProviderFields form={apiKeyForm} onChange={updateApiKeyForm} />
             <Field label="Responses WebSocket（可选）">
               <input
                 value={apiKeyForm.websocketUrl}

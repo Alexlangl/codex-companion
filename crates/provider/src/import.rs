@@ -603,6 +603,10 @@ pub struct ApiKeyProviderImportRequest {
     pub api_key: String,
     pub env_var: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub azure_api_key: bool,
+    #[serde(default)]
+    pub azure_deployment: Option<String>,
     pub refresh_interval_seconds: Option<u64>,
     #[serde(default)]
     pub usage_query: Option<crate::types::ProviderUsageQueryUpdate>,
@@ -631,6 +635,8 @@ pub fn import_api_key_provider(
             env_var,
             model,
             refresh_interval_seconds,
+            azure_api_key: false,
+            azure_deployment: None,
             usage_query: None,
         },
     )
@@ -657,6 +663,8 @@ fn import_api_key_provider_with_metadata(
         api_key,
         env_var,
         model,
+        azure_api_key,
+        azure_deployment,
         refresh_interval_seconds,
         usage_query,
     } = input;
@@ -670,6 +678,38 @@ fn import_api_key_provider_with_metadata(
         ));
     }
     let model = model.as_deref().and_then(normalize_non_empty);
+    let azure_deployment = azure_deployment.as_deref().and_then(normalize_non_empty);
+    if azure_api_key {
+        codex_companion_core::validate_azure_api_base_url(&base_url)?;
+        if kind == ProviderKind::OfficialCodex
+            || !model
+                .as_deref()
+                .is_some_and(codex_companion_core::is_gpt_text_model)
+        {
+            return Err(CompanionError::InvalidConfig(
+                "Azure 预设需要填写 GPT 文本模型 ID".into(),
+            ));
+        }
+        if azure_deployment.as_deref().is_none_or(|name| {
+            name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        }) {
+            return Err(CompanionError::InvalidConfig(
+                "Azure 部署名称只能包含字母、数字、短横线、下划线和点，长度 1–128".into(),
+            ));
+        }
+        if websocket_url.is_some() {
+            return Err(CompanionError::InvalidConfig(
+                "Azure v1 预设使用 HTTPS Responses，请清空自定义 WebSocket 地址".into(),
+            ));
+        }
+    } else if azure_deployment.is_some() {
+        return Err(CompanionError::InvalidConfig(
+            "Azure 部署名仅能用于显式启用的 Azure API Key 模式".into(),
+        ));
+    }
     let provider_id = provider_id
         .as_deref()
         .and_then(sanitize_provider_id)
@@ -700,7 +740,7 @@ fn import_api_key_provider_with_metadata(
 
     let mut model_map = BTreeMap::new();
     if let Some(model) = model {
-        model_map.insert(model.clone(), model);
+        model_map.insert(model.clone(), azure_deployment.unwrap_or(model));
     }
     let existing_provider = store.load()?.providers.get(&provider_id).cloned();
     let existed = existing_provider.is_some();
@@ -730,7 +770,14 @@ fn import_api_key_provider_with_metadata(
         refresh_interval_seconds: refresh_interval_seconds
             .unwrap_or_else(default_refresh_interval_seconds),
         account: Some(ProviderAccountInfo {
-            auth_mode: Some("apikey".to_string()),
+            auth_mode: Some(
+                if azure_api_key {
+                    "azure_api_key"
+                } else {
+                    "apikey"
+                }
+                .to_string(),
+            ),
             display_name: Some(provider_name.clone()),
             email: account_email,
             usage_query,
@@ -811,6 +858,12 @@ fn prepare_api_key_provider_from_json(
     let model = extract_model(value);
     let kind = infer_api_key_provider_kind(value, &base_url);
     let websocket_url = extract_websocket_url(value);
+    let azure_api_key = value
+        .get("azure_api_key")
+        .or_else(|| value.get("azureApiKey"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let azure_deployment = pick_string(value, &[&["azure_deployment"], &["azureDeployment"]]);
 
     Ok(ProviderImportPlan::ApiKey {
         input: ApiKeyProviderImportRequest {
@@ -822,6 +875,8 @@ fn prepare_api_key_provider_from_json(
             env_var: None,
             model,
             refresh_interval_seconds: None,
+            azure_api_key,
+            azure_deployment,
             usage_query: None,
         },
         provider_id,
@@ -926,6 +981,8 @@ pub fn import_local_codex_provider(
                 env_var: config_provider.api_key_env_var.clone(),
                 model: config_provider.model.clone(),
                 refresh_interval_seconds: None,
+                azure_api_key: false,
+                azure_deployment: None,
                 usage_query: None,
             },
         );
@@ -1002,6 +1059,8 @@ pub fn import_local_codex_provider(
                 env_var: config_provider.api_key_env_var.clone(),
                 model: config_provider.model.clone(),
                 refresh_interval_seconds: None,
+                azure_api_key: false,
+                azure_deployment: None,
                 usage_query: None,
             },
         );
@@ -1786,6 +1845,8 @@ fn extract_provider_account_info(
         quota_percent,
         quota_reset_at,
         quota_windows,
+        model_quota_windows: Default::default(),
+        quota_updated_at: Default::default(),
         usage_total: None,
         usage_used: None,
         usage_available: None,
@@ -3043,6 +3104,68 @@ base_url = "https://api.deepseek.com/v1"
     }
 
     #[test]
+    fn azure_import_maps_deployment_and_roundtrips_explicit_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(temp.path().join("config.json"));
+        let input = serde_json::json!({"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key","api_base_url":"https://fixture.openai.azure.com/openai/v1","api_provider_name":"Azure Fixture","azure_api_key":true,"model":"gpt-6.2-sol","azure_deployment":"my-gpt-deployment"});
+        let outcome = import_provider_json(&store, &input.to_string(), None, None).unwrap();
+        assert!(codex_companion_core::provider_uses_azure_api_key(
+            &outcome.provider
+        ));
+        assert_eq!(
+            outcome
+                .provider
+                .model_map
+                .get("gpt-6.2-sol")
+                .map(String::as_str),
+            Some("my-gpt-deployment")
+        );
+        let exported =
+            crate::export::export_provider_json(&store, &outcome.provider.id, None).unwrap();
+        let values: serde_json::Value = serde_json::from_str(&exported.json_content).unwrap();
+        assert_eq!(values[0]["azure_api_key"], true);
+        let copy = ConfigStore::new(temp.path().join("copy/config.json"));
+        let imported = import_provider_json(&copy, &values[0].to_string(), None, None).unwrap();
+        assert!(codex_companion_core::provider_uses_azure_api_key(
+            &imported.provider
+        ));
+        assert_eq!(imported.provider.model_map, outcome.provider.model_map);
+    }
+
+    #[test]
+    fn azure_import_rejects_malformed_profile_without_writing_credentials() {
+        for (url, model, deployment) in [
+            (
+                "https://fixture.openai.azure.com.evil.test/openai/v1",
+                "gpt-6.2-sol",
+                "deploy",
+            ),
+            (
+                "https://fixture.openai.azure.com/openai/v1",
+                "gpt-image-1",
+                "deploy",
+            ),
+            (
+                "https://fixture.openai.azure.com/openai/v1",
+                "gpt-6.2-sol",
+                "",
+            ),
+            (
+                "https://fixture.openai.azure.com/openai/v1",
+                "gpt-6.2-sol",
+                "../other",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = ConfigStore::new(temp.path().join("config.json"));
+            let input = serde_json::json!({"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key","api_base_url":url,"api_provider_name":"Azure Fixture","azure_api_key":true,"model":model,"azure_deployment":deployment});
+            assert!(import_provider_json(&store, &input.to_string(), None, None).is_err());
+            assert!(store.load().unwrap().providers.is_empty());
+            assert!(!temp.path().join("auth").exists());
+        }
+    }
+
+    #[test]
     fn reimporting_api_key_provider_with_env_removes_managed_key_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let store = ConfigStore::new(temp.path().join("config.json"));
@@ -3057,6 +3180,8 @@ base_url = "https://api.deepseek.com/v1"
                 env_var: None,
                 model: None,
                 refresh_interval_seconds: None,
+                azure_api_key: false,
+                azure_deployment: None,
                 usage_query: None,
             },
         )
@@ -3074,6 +3199,8 @@ base_url = "https://api.deepseek.com/v1"
                 env_var: Some("EXAMPLE_RELAY_API_KEY".to_string()),
                 model: None,
                 refresh_interval_seconds: None,
+                azure_api_key: false,
+                azure_deployment: None,
                 usage_query: None,
             },
         )

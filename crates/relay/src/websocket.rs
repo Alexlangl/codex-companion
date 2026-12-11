@@ -17,10 +17,10 @@ use codex_companion_health::{
     repair_legacy_auth_misclassification, FailureClassification,
 };
 use codex_companion_provider::{
-    ensure_agent_identity_authorization, ensure_codex_auth_snapshot_with_status_detailed,
-    provider_uses_agent_identity, provider_uses_codex_oauth,
-    refresh_codex_auth_snapshot_after_unauthorized_detailed, resolve_auth_token,
-    selected_providers_for_group, CodexOAuthError,
+    ensure_agent_identity_authorization,
+    ensure_codex_auth_snapshot_with_status_detailed_with_client, provider_uses_agent_identity,
+    provider_uses_codex_oauth, refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client,
+    resolve_auth_token, selected_providers_for_group, CodexOAuthError,
 };
 use futures_util::{
     stream::{SplitSink, SplitStream},
@@ -472,7 +472,7 @@ async fn connect_provider_websocket_with_options(
             .account_concurrency
             .acquire(
                 provider,
-                policy.max_account_concurrency,
+                codex_companion_core::account_concurrency_limit(policy, provider),
                 policy.account_concurrency_wait_ms,
             )
             .await
@@ -481,6 +481,9 @@ async fn connect_provider_websocket_with_options(
     if !websocket_provider_available(state, provider, None) {
         return Err(WebSocketConnectError::message("account_policy_unavailable"));
     }
+    let provider_client = state
+        .provider_client(provider)
+        .map_err(WebSocketConnectError::message)?;
     let mut agent_task_id = None;
     let mut official_oauth = false;
     let mut chatgpt_account_id = provider
@@ -491,22 +494,28 @@ async fn connect_provider_websocket_with_options(
     let mut authorization = if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider) {
         Some(format!(
             "Bearer {}",
-            codex_companion_provider::chatgpt_plan::ensure_plan_access(provider)
-                .await
-                .map_err(WebSocketConnectError::message)?
+            codex_companion_provider::chatgpt_plan::ensure_plan_access_with_client(
+                provider,
+                &provider_client
+            )
+            .await
+            .map_err(WebSocketConnectError::message)?
         ))
     } else if provider.kind == ProviderKind::OfficialCodex {
         if provider_uses_agent_identity(provider) {
-            let auth = ensure_agent_identity_authorization(&state.client, provider, None)
+            let auth = ensure_agent_identity_authorization(&provider_client, provider, None)
                 .await
                 .map_err(|error| WebSocketConnectError::message(error.to_string()))?;
             agent_task_id = Some(auth.task_id);
             Some(auth.header)
         } else if provider_uses_codex_oauth(provider) {
             official_oauth = true;
-            let (auth, _) = ensure_codex_auth_snapshot_with_status_detailed(provider)
-                .await
-                .map_err(WebSocketConnectError::oauth)?;
+            let (auth, _) = ensure_codex_auth_snapshot_with_status_detailed_with_client(
+                provider,
+                &provider_client,
+            )
+            .await
+            .map_err(WebSocketConnectError::oauth)?;
             chatgpt_account_id = auth.account_id.or(chatgpt_account_id);
             Some(format!("Bearer {}", auth.access_token))
         } else {
@@ -522,14 +531,14 @@ async fn connect_provider_websocket_with_options(
     )
     .map_err(WebSocketConnectError::message)?;
     forward_session_headers(state, provider, &mut request);
-    let websocket = match connect_websocket_with_timeout(request).await {
+    let websocket = match connect_provider_socket(state, provider, request).await {
         Ok(websocket) => websocket,
         Err(error)
             if error.status == Some(StatusCode::UNAUTHORIZED.as_u16())
                 && agent_task_id.is_some() =>
         {
             let auth = ensure_agent_identity_authorization(
-                &state.client,
+                &provider_client,
                 provider,
                 agent_task_id.as_deref(),
             )
@@ -542,7 +551,7 @@ async fn connect_provider_websocket_with_options(
             )
             .map_err(WebSocketConnectError::message)?;
             forward_session_headers(state, provider, &mut request);
-            connect_websocket_with_timeout(request)
+            connect_provider_socket(state, provider, request)
                 .await
                 .map_err(|error| error.with_prefix("WebSocket task 恢复后仍连接失败"))?
         }
@@ -559,11 +568,14 @@ async fn connect_provider_websocket_with_options(
             else {
                 return Err(error);
             };
-            let auth =
-                refresh_codex_auth_snapshot_after_unauthorized_detailed(provider, access_token)
-                    .await
-                    .map_err(WebSocketConnectError::oauth)
-                    .map_err(|refresh_error| refresh_error.with_prefix("OAuth 401 后刷新失败"))?;
+            let auth = refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client(
+                provider,
+                access_token,
+                &provider_client,
+            )
+            .await
+            .map_err(WebSocketConnectError::oauth)
+            .map_err(|refresh_error| refresh_error.with_prefix("OAuth 401 后刷新失败"))?;
             chatgpt_account_id = auth.account_id.or(chatgpt_account_id);
             authorization = Some(format!("Bearer {}", auth.access_token));
             let mut request = websocket_request_with_account_id(
@@ -573,7 +585,7 @@ async fn connect_provider_websocket_with_options(
             )
             .map_err(WebSocketConnectError::message)?;
             forward_session_headers(state, provider, &mut request);
-            connect_websocket_with_timeout(request)
+            connect_provider_socket(state, provider, request)
                 .await
                 .map_err(|error| error.with_prefix("OAuth 刷新后仍连接失败"))?
         }
@@ -596,29 +608,40 @@ async fn connect_provider_websocket_with_options(
     })
 }
 
-async fn connect_websocket_with_timeout(
+async fn connect_provider_socket(
+    state: &RelayState,
+    provider: &ProviderConfig,
     request: tokio_tungstenite::tungstenite::http::Request<()>,
 ) -> Result<UpstreamWebSocket, WebSocketConnectError> {
-    match tokio::time::timeout(WEBSOCKET_CONNECT_TIMEOUT, connect_websocket(request)).await {
-        Err(_) => Err(WebSocketConnectError::message("WebSocket 连接超时")),
-        Ok(result) => result,
-    }
+    let client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+        &state.store,
+        &provider.id,
+    )
+    .map_err(|e| WebSocketConnectError::message(e.to_string()))?
+    .http1_only()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .map_err(|_| WebSocketConnectError::message("无法创建账号 WebSocket 客户端"))?;
+    tokio::time::timeout(
+        WEBSOCKET_CONNECT_TIMEOUT,
+        connect_websocket_observed(request, &client, Some((&state.store, provider))),
+    )
+    .await
+    .map_err(|_| WebSocketConnectError::message("WebSocket 连接超时"))?
 }
 
-async fn connect_websocket(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
-) -> Result<UpstreamWebSocket, WebSocketConnectError> {
-    let client = codex_companion_core::http_client_builder()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| WebSocketConnectError::message("无法创建 WebSocket HTTP 客户端"))?;
-    connect_websocket_with_client(request, &client).await
-}
-
+#[cfg(test)]
 async fn connect_websocket_with_client(
     request: tokio_tungstenite::tungstenite::http::Request<()>,
     client: &reqwest::Client,
+) -> Result<UpstreamWebSocket, WebSocketConnectError> {
+    connect_websocket_observed(request, client, None).await
+}
+
+async fn connect_websocket_observed(
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    client: &reqwest::Client,
+    observer: Option<(&codex_companion_core::ConfigStore, &ProviderConfig)>,
 ) -> Result<UpstreamWebSocket, WebSocketConnectError> {
     // Use the same proxy discovery as HTTP requests, including macOS system
     // proxies. connect_async opens a direct TCP socket and ignores them.
@@ -660,6 +683,19 @@ async fn connect_websocket_with_client(
             failure: None,
             retry_after,
         });
+    }
+    if let Some((store, provider)) = observer {
+        if let Some(observation) =
+            codex_companion_core::quota_observation::QuotaObservation::from_headers(
+                response.headers(),
+            )
+        {
+            let _ = codex_companion_core::quota_observation::record_observation(
+                store,
+                provider,
+                &observation,
+            );
+        }
     }
     let headers = response.headers();
     let valid_upgrade = headers
@@ -740,9 +776,9 @@ async fn connect_candidate_websocket_from(
         };
         let (selected, permit) = state
             .account_concurrency
-            .acquire_any(
+            .acquire_any_with_limit(
                 waiting,
-                policy.max_account_concurrency,
+                |p| codex_companion_core::account_concurrency_limit(policy, p),
                 policy.account_concurrency_wait_ms,
                 |p| websocket_provider_available(state, p, replay),
             )
@@ -769,6 +805,7 @@ async fn connect_candidate_websocket_from(
                             frame.clone(),
                             provider,
                             session_mapping_enabled(state),
+                            Some(&state.store),
                         ))
                         .await
                     {
@@ -844,9 +881,9 @@ async fn connect_next_websocket(
         let policy = &config.relay.account_protection;
         let (selected, permit) = state
             .account_concurrency
-            .acquire_any(
+            .acquire_any_with_limit(
                 &remaining,
-                policy.max_account_concurrency,
+                |p| codex_companion_core::account_concurrency_limit(policy, p),
                 policy.account_concurrency_wait_ms,
                 |p| websocket_provider_available(state, p, replay),
             )
@@ -874,6 +911,7 @@ async fn connect_next_websocket(
                             frame.clone(),
                             provider,
                             session_mapping_enabled(state),
+                            Some(&state.store),
                         ))
                         .await
                     {
@@ -959,15 +997,39 @@ fn websocket_request_with_account_id(
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
     let url = effective_websocket_url(provider)
         .ok_or_else(|| "provider 未配置 websocket_url".to_string())?;
+    let azure_api_key = codex_companion_core::provider_uses_azure_api_key(provider);
+    if azure_api_key {
+        let mut endpoint =
+            url::Url::parse(&url).map_err(|_| "Azure WebSocket URL 无效".to_string())?;
+        let base =
+            url::Url::parse(&provider.base_url).map_err(|_| "Azure Base URL 无效".to_string())?;
+        if endpoint.scheme() != "wss" || endpoint.host_str() != base.host_str() {
+            return Err("Azure WebSocket 必须使用同一 Azure 资源的 WSS 地址".into());
+        }
+        endpoint
+            .set_scheme("https")
+            .map_err(|_| "Azure WebSocket URL 无效".to_string())?;
+        codex_companion_core::validate_azure_api_base_url(endpoint.as_str())
+            .map_err(|_| "Azure WebSocket URL 无效".to_string())?;
+    }
     let mut request = url
         .as_str()
         .into_client_request()
         .map_err(|error| format!("WebSocket URL 无效: {error}"))?;
     if let Some(authorization) = authorization {
+        let (name, value) = if azure_api_key {
+            (
+                header::HeaderName::from_static("api-key"),
+                authorization
+                    .strip_prefix("Bearer ")
+                    .unwrap_or(authorization),
+            )
+        } else {
+            (header::AUTHORIZATION, authorization)
+        };
         request.headers_mut().insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(authorization)
-                .map_err(|_| "WebSocket Authorization 无效".to_string())?,
+            name,
+            HeaderValue::from_str(value).map_err(|_| "WebSocket Authorization 无效".to_string())?,
         );
     }
     if let Some(account_id) = account_id_override
@@ -1295,6 +1357,7 @@ async fn bridge_websocket(
                     message.clone(),
                     &provider,
                     session_mapping_enabled(&state),
+                    Some(&state.store),
                 );
                 let mut outbound = normalized.clone();
                 if starts_tracked_response
@@ -1520,6 +1583,25 @@ async fn bridge_websocket(
                 }
                 last_upstream_activity = tokio::time::Instant::now();
 
+                let quota_bytes = match &upstream_message {
+                    UpstreamMessage::Text(text) => text.as_bytes(),
+                    UpstreamMessage::Binary(bytes) => bytes.as_ref(),
+                    _ => &[],
+                };
+                if let Ok(value) = serde_json::from_slice::<Value>(quota_bytes) {
+                    if let Some(observation) =
+                        codex_companion_core::quota_observation::QuotaObservation::from_event(
+                            &value,
+                        )
+                    {
+                        let _ = codex_companion_core::quota_observation::record_observation(
+                            &state.store,
+                            &provider,
+                            &observation,
+                        );
+                    }
+                }
+
                 if let Some(preload) = pending.preload.as_mut() {
                     let bytes = match &upstream_message {
                         UpstreamMessage::Text(t) => t.as_bytes(),
@@ -1639,6 +1721,7 @@ async fn bridge_websocket(
                                         frame,
                                         &provider,
                                         session_mapping_enabled(&state),
+                                        Some(&state.store),
                                     ))
                                     .await
                                     .is_ok()
@@ -1789,6 +1872,9 @@ async fn bridge_websocket(
                         record_websocket_failure(&state, &provider, status, None, &detail);
                     }
                     WebSocketUpstreamEvent::OutputStarted => {
+                        if let Some(audit) = pending.audit.as_ref() {
+                            audit.first_response();
+                        }
                         pending.mark_output_started();
                     }
                     WebSocketUpstreamEvent::Terminal => {
@@ -2220,6 +2306,7 @@ async fn reconnect_current_websocket(
                 frame.clone(),
                 &current_provider,
                 session_mapping_enabled(state),
+                Some(&state.store),
             ))
             .await
         {
@@ -2265,10 +2352,17 @@ async fn refresh_and_reconnect_current_oauth_websocket(
         .ok_or_else(|| {
             WebSocketConnectError::message("当前 WebSocket 未记录 OAuth access token")
         })?;
-    refresh_codex_auth_snapshot_after_unauthorized_detailed(provider, failed_access_token)
-        .await
-        .map_err(WebSocketConnectError::oauth)
-        .map_err(|error| error.with_prefix("WebSocket in-band OAuth 401 后刷新失败"))?;
+    let provider_client = state
+        .provider_client(provider)
+        .map_err(WebSocketConnectError::message)?;
+    refresh_codex_auth_snapshot_after_unauthorized_detailed_with_client(
+        provider,
+        failed_access_token,
+        &provider_client,
+    )
+    .await
+    .map_err(WebSocketConnectError::oauth)
+    .map_err(|error| error.with_prefix("WebSocket in-band OAuth 401 后刷新失败"))?;
 
     // The refresh helper has already persisted the new snapshot. Do not issue
     // a second forced refresh if its replacement handshake also returns 401;
@@ -2288,6 +2382,7 @@ async fn refresh_and_reconnect_current_oauth_websocket(
                 frame.clone(),
                 &current_provider,
                 session_mapping_enabled(state),
+                Some(&state.store),
             ))
             .await
             .map_err(|error| {
@@ -2636,11 +2731,13 @@ fn client_to_upstream_for_provider(
     message: ClientMessage,
     provider: &ProviderConfig,
     map_session_ids: bool,
+    store: Option<&codex_companion_core::ConfigStore>,
 ) -> UpstreamMessage {
     client_message_to_upstream(normalize_client_frame_for_provider(
         message,
         provider,
         map_session_ids,
+        store,
     ))
 }
 
@@ -2730,12 +2827,34 @@ fn normalize_client_frame_for_provider(
     message: ClientMessage,
     provider: &ProviderConfig,
     map_session_ids: bool,
+    store: Option<&codex_companion_core::ConfigStore>,
 ) -> ClientMessage {
     match message {
         ClientMessage::Text(text) => {
             let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
                 return ClientMessage::Text(text);
             };
+            if let Some(store) = store {
+                let request = if value["response"].is_object() {
+                    &mut value["response"]
+                } else {
+                    &mut value
+                };
+                if let Err(error) = crate::model_preferences::apply(
+                    store,
+                    provider,
+                    &mut HeaderMap::new(),
+                    request,
+                    true,
+                ) {
+                    let _ = codex_companion_core::append_diagnostic_log(
+                        &store.data_dir(),
+                        "warn",
+                        "model-settings",
+                        &error,
+                    );
+                }
+            }
             crate::session_identity::body(provider, &mut value, map_session_ids);
             if !normalize_client_json_for_provider(&mut value, provider) && !map_session_ids {
                 return ClientMessage::Text(text);
@@ -2746,6 +2865,27 @@ fn normalize_client_frame_for_provider(
             let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
                 return ClientMessage::Binary(bytes);
             };
+            if let Some(store) = store {
+                let request = if value["response"].is_object() {
+                    &mut value["response"]
+                } else {
+                    &mut value
+                };
+                if let Err(error) = crate::model_preferences::apply(
+                    store,
+                    provider,
+                    &mut HeaderMap::new(),
+                    request,
+                    true,
+                ) {
+                    let _ = codex_companion_core::append_diagnostic_log(
+                        &store.data_dir(),
+                        "warn",
+                        "model-settings",
+                        &error,
+                    );
+                }
+            }
             crate::session_identity::body(provider, &mut value, map_session_ids);
             if !normalize_client_json_for_provider(&mut value, provider) && !map_session_ids {
                 return ClientMessage::Binary(bytes);
@@ -3388,6 +3528,42 @@ mod tests {
     }
 
     #[test]
+    fn azure_websocket_uses_api_key_only_for_same_resource_wss_endpoint() {
+        let mut azure = provider("azure", None);
+        azure.base_url = "https://fixture.openai.azure.com/openai/v1".into();
+        azure.account = Some(ProviderAccountInfo {
+            auth_mode: Some("azure_api_key".into()),
+            ..Default::default()
+        });
+        assert!(effective_websocket_url(&azure).is_none());
+        azure.websocket_url = Some("wss://fixture.openai.azure.com/openai/v1/responses".into());
+        let request = websocket_request(&azure, Some("Bearer azure-resource-key")).unwrap();
+        assert_eq!(request.headers()["api-key"], "azure-resource-key");
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        for endpoint in [
+            "ws://fixture.openai.azure.com/openai/v1/responses",
+            "wss://other.openai.azure.com/openai/v1/responses",
+            "wss://fixture.openai.azure.com.evil.test/openai/v1/responses",
+            "wss://fixture.openai.azure.com:444/openai/v1/responses",
+            "wss://fixture.openai.azure.com/openai/v1/responses?api-key=other",
+        ] {
+            azure.websocket_url = Some(endpoint.into());
+            assert!(
+                websocket_request(&azure, Some("Bearer azure-resource-key")).is_err(),
+                "{endpoint}"
+            );
+        }
+        azure.websocket_url = Some("wss://fixture.openai.azure.com/openai/v1/responses".into());
+        azure.account.as_mut().unwrap().auth_mode = None;
+        let request = websocket_request(&azure, Some("Bearer ordinary-token")).unwrap();
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            "Bearer ordinary-token"
+        );
+        assert!(!request.headers().contains_key("api-key"));
+    }
+
+    #[test]
     fn official_websocket_request_contains_identity_headers() {
         let mut provider = provider(
             "official",
@@ -3672,7 +3848,7 @@ mod tests {
         );
 
         let UpstreamMessage::Text(text) =
-            client_to_upstream_for_provider(message, &provider, false)
+            client_to_upstream_for_provider(message, &provider, false, None)
         else {
             panic!("expected text frame");
         };

@@ -410,7 +410,14 @@ async fn validate_identity(
     client_id: &str,
     nonce: Option<&str>,
 ) -> Result<Identity, String> {
-    let client = client()?;
+    validate_identity_with_client(token, client_id, nonce, &client()?).await
+}
+async fn validate_identity_with_client(
+    token: &str,
+    client_id: &str,
+    nonce: Option<&str>,
+    client: &reqwest::Client,
+) -> Result<Identity, String> {
     let discovery = response_json(
         client
             .get("https://auth.openai.com/.well-known/openid-configuration")
@@ -615,6 +622,12 @@ pub async fn complete_plan_login(
 }
 
 pub async fn ensure_plan_access(provider: &ProviderConfig) -> Result<String, String> {
+    ensure_plan_access_with_client(provider, &client()?).await
+}
+pub async fn ensure_plan_access_with_client(
+    provider: &ProviderConfig,
+    http: &reqwest::Client,
+) -> Result<String, String> {
     let path = auth_path(provider)?;
     let lock_path = path.clone();
     let _lock = tokio::task::spawn_blocking(move || {
@@ -634,8 +647,8 @@ pub async fn ensure_plan_access(provider: &ProviderConfig) -> Result<String, Str
             return Err("ChatGPT 授权已撤销，请重新登录".into());
         }
         let refreshed = response_json(
-            client()?
-                .post("https://auth.openai.com/api/accounts/oauth/token")
+            http.post("https://auth.openai.com/api/accounts/oauth/token")
+                .timeout(Duration::from_secs(30))
                 .form(&[
                     ("grant_type", "refresh_token"),
                     ("client_id", credentials.client_id.as_str()),
@@ -667,7 +680,8 @@ pub async fn ensure_plan_access(provider: &ProviderConfig) -> Result<String, Str
             Some(&credentials),
         )?;
         if next.id_token != credentials.id_token {
-            let identity = validate_identity(&next.id_token, &next.client_id, None).await?;
+            let identity =
+                validate_identity_with_client(&next.id_token, &next.client_id, None, http).await?;
             if identity.sub != credentials.subject {
                 return Err("ChatGPT 刷新返回了其他账号，已停止使用".into());
             }

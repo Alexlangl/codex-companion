@@ -1,3 +1,4 @@
+import { SessionContent, cancelSessionRequest } from "./SessionContent";
 import { Copy, History, Play, RefreshCw, RotateCcw, Search } from "lucide-react";
 import { useCallback, useDeferredValue, useEffect, useRef, useState } from "react";
 import { Badge, Button, Field, IconButton, Panel } from "../../components/ui";
@@ -20,6 +21,10 @@ type SessionsProps = {
 export function Sessions({ active, status }: SessionsProps) {
   const [codexDir, setCodexDir] = useState(status.codex.codexDir);
   const [query, setQuery] = useState("");
+  const [fullText, setFullText] = useState(false);
+  const [archive, setArchive] = useState("all");
+  const [selected, setSelected] = useState<SessionSummary | null>(null);
+  const pendingSearch = useRef("");
   const [page, setPage] = useState<SessionPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,12 +42,14 @@ export function Sessions({ active, status }: SessionsProps) {
   const load = useCallback(async (rebuild = false): Promise<void> => {
     const requestId = loadRequestRef.current + 1;
     loadRequestRef.current = requestId;
+    if (pendingSearch.current) cancelSessionRequest(pendingSearch.current);
+    const searchId = crypto.randomUUID(); pendingSearch.current = searchId;
     setLoading(true);
     try {
       const nextPage = await getSessionPage(codexDir, {
         query: deferredQuery,
         limit: 50,
-        rebuild,
+        rebuild, fullText, archive, requestId: searchId,
       });
       if (loadRequestRef.current === requestId) {
         setPage(nextPage);
@@ -57,12 +64,12 @@ export function Sessions({ active, status }: SessionsProps) {
         setLoading(false);
       }
     }
-  }, [codexDir, deferredQuery]);
+  }, [codexDir, deferredQuery, fullText, archive]);
 
   useEffect(() => {
     if (!active) return;
     const timer = window.setTimeout(() => void load(), deferredQuery ? 180 : 0);
-    return () => window.clearTimeout(timer);
+    return () => { window.clearTimeout(timer); if (pendingSearch.current) cancelSessionRequest(pendingSearch.current); loadRequestRef.current += 1; };
   }, [active, deferredQuery, load]);
 
   useEffect(() => {
@@ -126,6 +133,7 @@ export function Sessions({ active, status }: SessionsProps) {
     setLaunchMessage("");
     try {
       const outcome = await launchCli({
+        codexDir,
         workingDirectory,
         fallbackWorkingDirectories,
         terminal: status.config.app.preferredTerminal,
@@ -191,6 +199,7 @@ export function Sessions({ active, status }: SessionsProps) {
 
   return (
     <div className="content-grid sessions-stack">
+      {selected ? <SessionContent key={`${codexDir}:${selected.path}`} codexDir={codexDir} session={selected} onClose={() => setSelected(null)} /> : null}
       <Panel eyebrow="历史" title="Codex 会话">
         <div className="session-toolbar">
           <Field label="搜索会话">
@@ -207,7 +216,10 @@ export function Sessions({ active, status }: SessionsProps) {
           <Field label="Codex 数据目录">
             <input onChange={(event) => setCodexDir(event.target.value)} value={codexDir} />
           </Field>
+          <Field label="归档状态"><select value={archive} onChange={(event) => setArchive(event.target.value)}><option value="all">全部会话</option><option value="active">未归档</option><option value="archived">已归档</option></select></Field>
+          <label className="toggle-row"><input type="checkbox" checked={fullText} onChange={(event) => setFullText(event.target.checked)} />搜索正文与工具记录</label>
           <div className="session-toolbar-actions">
+            {loading ? <Button variant="secondary" onClick={() => { cancelSessionRequest(pendingSearch.current); loadRequestRef.current += 1; setLoading(false); }}>取消搜索</Button> : null}
             <Button disabled={loading} onClick={() => void load()} variant="secondary">
               <RefreshCw className={loading ? "spin-icon" : undefined} size={15} /> 刷新
             </Button>
@@ -242,6 +254,7 @@ export function Sessions({ active, status }: SessionsProps) {
                 <span title={session.parentId}>父会话 {compactSessionId(session.parentId)}</span>
               ) : null}
               <code>{session.id}</code>
+              <Button variant="secondary" onClick={() => setSelected(session)}>查看消息与目标</Button>
             </div>
             <div className="session-row-meta">
               <span>{formatTime(session.modifiedAt)}</span>

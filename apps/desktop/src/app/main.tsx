@@ -26,6 +26,9 @@ import { createRoot } from "react-dom/client";
 import { Button, IconButton } from "../components/ui";
 import { Dashboard } from "../features/dashboard/Dashboard";
 import { Groups } from "../features/groups/Groups";
+import { CodexTools } from "../features/tools/CodexTools";
+import { RuntimeSettings } from "../features/runtime/RuntimeSettings";
+import { QuotaHistory } from "../features/token/QuotaHistory";
 import { Models } from "../features/models/Models";
 import { Providers } from "../features/providers/Providers";
 import {
@@ -76,6 +79,8 @@ const pageMeta = {
   providers: { title: "账号", description: "管理认证材料、健康状态与启动方式" },
   groups: { title: "分组", description: "编排账号顺序与故障切换策略" },
   models: { title: "模型", description: "比对本地缓存、官方账号与中转支持范围" },
+  tools: { title: "Codex 工具", description: "管理 CLI、插件、Skills 与 MCP" },
+  runtime: { title: "运行环境", description: "配置账号网络与 SSH 同步" },
   relay: { title: "转发", description: "监控本地 API、客户端与请求路由" },
   token: { title: "用量", description: "分析本地会话 Token 与估算成本" },
   sessions: { title: "会话", description: "查找并恢复本地 Codex 会话" },
@@ -256,6 +261,8 @@ function App() {
                     <NavigationGroup label="服务">
                       <Tab value="relay" icon={<RadioTower aria-hidden="true" size={16} />} label="转发" showTooltip={isSidebarCollapsed} />
                       <Tab value="token" icon={<Gauge aria-hidden="true" size={16} />} label="用量" showTooltip={isSidebarCollapsed} />
+                      <Tab value="tools" icon={<Hammer aria-hidden="true" size={16} />} label="Codex 工具" showTooltip={isSidebarCollapsed} />
+                      <Tab value="runtime" icon={<SettingsIcon aria-hidden="true" size={16} />} label="运行环境" showTooltip={isSidebarCollapsed} />
                       <Tab value="sessions" icon={<History aria-hidden="true" size={16} />} label="会话" showTooltip={isSidebarCollapsed} />
                     </NavigationGroup>
                     <NavigationGroup label="系统">
@@ -347,6 +354,13 @@ function App() {
                 </Tabs.Content>
                 <Tabs.Content className="tabs-content" value="token">
                   <TokenStats active={activeTab === "token"} status={status} onLoad={actions.loadTokenUsage} />
+                  <QuotaHistory status={status} />
+                </Tabs.Content>
+                <Tabs.Content className="tabs-content" value="tools">
+                  <CodexTools active={activeTab === "tools"} codexDir={status.codex.codexDir} />
+                </Tabs.Content>
+                <Tabs.Content className="tabs-content" value="runtime">
+                  <RuntimeSettings providers={Object.values(status.config.providers)} />
                 </Tabs.Content>
                 <Tabs.Content className="tabs-content" value="sessions">
                   <Sessions active={activeTab === "sessions"} status={status} />

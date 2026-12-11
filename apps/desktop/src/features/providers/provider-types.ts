@@ -8,6 +8,9 @@ export interface ApiKeyForm {
   kind: ApiKeyKind;
   baseUrl: string;
   websocketUrl: string;
+  model: string;
+  azureApiKey: boolean;
+  azureDeployment: string;
   apiKey: string;
   envVar: string;
   refreshIntervalSeconds: number;
@@ -32,6 +35,9 @@ export const emptyApiKeyForm: ApiKeyForm = {
   kind: "openai_compatible",
   baseUrl: "",
   websocketUrl: "",
+  model: "",
+  azureApiKey: false,
+  azureDeployment: "",
   apiKey: "",
   envVar: "",
   refreshIntervalSeconds: 60,

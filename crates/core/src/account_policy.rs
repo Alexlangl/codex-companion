@@ -87,6 +87,37 @@ pub fn account_policy_block_reason(
     {
         return None;
     }
+    if provider.kind == ProviderKind::OfficialCodex {
+        if let (Some(account), Some(model)) = (&provider.account, model) {
+            let mapped = provider
+                .model_map
+                .get(model)
+                .map(String::as_str)
+                .unwrap_or(model);
+            for (pool, windows) in &account.model_quota_windows {
+                if pool != mapped && pool != base_model_key(mapped) {
+                    continue;
+                }
+                for window in windows {
+                    let fresh = account
+                        .quota_updated_at
+                        .get(&format!("{pool}:{}", window.label))
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|at| {
+                            (0..=180).contains(&now.signed_duration_since(at).num_seconds())
+                        });
+                    let reset_passed = window
+                        .reset_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|at| at <= now);
+                    if fresh && !reset_passed && window.remaining_percent <= 0.0 {
+                        return Some("model_quota_exhausted");
+                    }
+                }
+            }
+        }
+    }
     let reserve = account_policy?.quota_reserve.as_ref()?;
     if provider.kind != ProviderKind::OfficialCodex {
         return None;
@@ -94,17 +125,10 @@ pub fn account_policy_block_reason(
     let Some(account) = provider.account.as_ref() else {
         return Some("quota_snapshot_unknown");
     };
-    let Some(at) = account
+    let refreshed_at = account
         .last_refresh_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-    else {
-        return Some("quota_snapshot_unknown");
-    };
-    let age = now.signed_duration_since(at).num_seconds();
-    if !(0..=180).contains(&age) {
-        return Some("quota_snapshot_stale");
-    }
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
     for (label, threshold, present) in [
         (
             "5h",
@@ -127,6 +151,17 @@ pub fn account_policy_block_reason(
         else {
             return Some("quota_window_unknown");
         };
+        let observed = account
+            .quota_updated_at
+            .get(&format!("codex:{label}"))
+            .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+            .or(refreshed_at);
+        let Some(observed) = observed else {
+            return Some("quota_snapshot_unknown");
+        };
+        if !(0..=180).contains(&now.signed_duration_since(observed).num_seconds()) {
+            return Some("quota_snapshot_stale");
+        }
         if !(1..=100).contains(&threshold)
             || !window.remaining_percent.is_finite()
             || !(0.0..=100.0).contains(&window.remaining_percent)
@@ -154,6 +189,14 @@ pub fn account_concurrency_key(provider: &ProviderConfig) -> String {
     crate::provider_relay_auth_ref(provider)
         .map(|auth| format!("auth:{auth}"))
         .unwrap_or_else(|| format!("provider:{}", provider.id))
+}
+
+pub fn account_concurrency_limit(policy: &AccountProtection, provider: &ProviderConfig) -> u16 {
+    policy
+        .providers
+        .get(&provider.id)
+        .and_then(|p| p.max_concurrency)
+        .unwrap_or(policy.max_account_concurrency)
 }
 
 #[cfg(test)]

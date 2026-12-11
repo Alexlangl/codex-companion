@@ -60,19 +60,22 @@ impl BoundRelay {
         let state = RelayState::new_with_api_key_floor(self.store, client, self.enforce_api_key);
         let app = relay_router(state);
         let bind_addr = self.outcome.bind_addr.clone();
-        axum::serve(self.listener, app)
-            .with_graceful_shutdown(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let Ok(config) = store.load() else { continue };
-                    if config.relay.bind_addr() != bind_addr
-                        || config.relay.require_api_key != configured_require_api_key
-                    {
-                        break;
-                    }
+        axum::serve(
+            self.listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let Ok(config) = store.load() else { continue };
+                if config.relay.bind_addr() != bind_addr
+                    || config.relay.require_api_key != configured_require_api_key
+                {
+                    break;
                 }
-            })
-            .await?;
+            }
+        })
+        .await?;
         Ok(self.outcome)
     }
 }
@@ -102,7 +105,47 @@ fn relay_router_with_body_limit(state: RelayState, body_limit: usize) -> Router 
                 .allow_headers(AllowHeaders::mirror_request()),
         )
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            validate_local_host,
+        ))
         .with_state(state)
+}
+
+async fn validate_local_host(
+    axum::extract::State(state): axum::extract::State<RelayState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let loopback_peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback());
+    if state.enforce_api_key && loopback_peer {
+        let host = request
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| request.uri().authority().map(|v| v.as_str()));
+        if !host.is_some_and(local_request_host_allowed) {
+            return axum::response::IntoResponse::into_response((
+                axum::http::StatusCode::FORBIDDEN,
+                "本机请求的 Host 必须是 localhost 或 IP 地址",
+            ));
+        }
+    }
+    next.run(request).await
+}
+
+fn local_request_host_allowed(host: &str) -> bool {
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
 }
 
 fn validate_relay_bind_security(relay: &RelayConfig, addr: SocketAddr) -> anyhow::Result<()> {
@@ -141,6 +184,42 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn ipv6_listener_urls_and_local_host_validation_are_unambiguous() {
+        for host in ["::1", "[::1]"] {
+            let relay = RelayConfig {
+                host: host.into(),
+                port: 19999,
+                ..Default::default()
+            };
+            assert_eq!(relay.base_url(), "http://[::1]:19999/v1");
+            assert!(relay
+                .bind_addr()
+                .parse::<SocketAddr>()
+                .unwrap()
+                .ip()
+                .is_loopback());
+        }
+        for host in [
+            "localhost:19999",
+            "LOCALHOST",
+            "127.0.0.1:19999",
+            "[::1]:19999",
+            "192.168.1.10:19999",
+        ] {
+            assert!(local_request_host_allowed(host), "{host}");
+        }
+        for host in [
+            "evil.example:19999",
+            "localhost.evil.example",
+            "http://localhost",
+            "localhost/path",
+            "",
+        ] {
+            assert!(!local_request_host_allowed(host), "{host}");
+        }
+    }
 
     #[test]
     fn non_loopback_bind_requires_api_key() {

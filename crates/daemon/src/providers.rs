@@ -4,7 +4,7 @@ use codex_companion_core::{ProviderConfig, ProviderHealth, ProviderImportProgres
 use codex_companion_provider::{
     add_provider, export_provider_json, import_api_key_provider, import_api_key_provider_request,
     import_local_codex_provider, import_provider_json, import_provider_json_many, list_providers,
-    refresh_provider_status, remove_provider, review_provider_json_many, test_provider,
+    refresh_provider_status, remove_provider, review_provider_json_many,
     ApiKeyProviderImportRequest, ApiKeyProviderUpdate, ProviderExportFormat, ProviderExportOutput,
     ProviderImportBatchReport, ProviderImportOutcome, ProviderImportReviewReport, ProviderUpsert,
     ProviderUsageQueryTestInput,
@@ -122,7 +122,7 @@ impl CompanionDaemon {
             .providers
             .get(id)
             .ok_or_else(|| format!("unknown provider: {id}"))?;
-        test_provider(provider).await
+        codex_companion_provider::test_provider_with_store(&self.store, provider).await
     }
 
     pub async fn test_usage_query(

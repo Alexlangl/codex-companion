@@ -44,10 +44,28 @@ export function AccountProtectionFields({ value, providers, onChange }: {
             return (
               <fieldset className="configuration-fields" key={id}>
                 <legend>{providerAccountTitle(provider)}</legend>
+                <Field label="此账号默认速度">
+                  <select value={policy.serviceTier ?? ""} onChange={(event) => {
+                    const tier = event.target.value;
+                    updateAccount(id, { ...policy, serviceTier: tier === "default" || tier === "priority" || tier === "flex" ? tier : null });
+                  }}>
+                    <option value="">沿用默认</option><option value="default">Standard</option><option value="priority">Fast / Priority</option><option value="flex">Flex</option>
+                  </select>
+                </Field>
+                <p className="field-hint">仅填补未指定的服务档位；会话选择和单模型设置优先。上游需支持所选档位，价格可能不同。</p>
+                <Field label="此账号最大并发（留空继承，0 不限制）">
+                  <input type="number" min={0} max={256} step={1} value={policy.maxConcurrency ?? ""}
+                    onChange={(event) => updateAccount(id, { ...policy, maxConcurrency: event.target.value === "" ? null : event.target.valueAsNumber })} />
+                </Field>
                 <ModelRules label="此账号排除模型" value={policy.excludedModels}
                   onChange={(excludedModels) => updateAccount(id, { ...policy, excludedModels })} />
                 {provider.kind === "official_codex" ? (
                   <>
+                    <label className="toggle-row">
+                      <input type="checkbox" checked={Boolean(policy.manualQuotaRefresh)}
+                        onChange={(event) => updateAccount(id, { ...policy, manualQuotaRefresh: event.target.checked })} />
+                      <span>仅手动查询配额（保留 OAuth 自动续期和请求内额度同步）</span>
+                    </label>
                     <label className="toggle-row">
                       <input type="checkbox" checked={Boolean(reserve)} onChange={(event) => updateAccount(id, {
                         ...policy,

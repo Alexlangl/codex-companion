@@ -1,3 +1,5 @@
+mod compat_commands;
+use compat_commands::*;
 mod codex_oauth;
 
 use codex_companion_core::{
@@ -1020,6 +1022,9 @@ async fn get_session_page(
     query: Option<String>,
     limit: Option<usize>,
     rebuild: Option<bool>,
+    full_text: Option<bool>,
+    archive: Option<String>,
+    request_id: Option<String>,
 ) -> Result<codex_companion_core::SessionPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let codex_dir = match codex_dir.filter(|value| !value.trim().is_empty()) {
@@ -1027,11 +1032,14 @@ async fn get_session_page(
             None => default_codex_dir().map_err(|error| error.to_string())?,
         };
         daemon()?
-            .session_page(
+            .session_page_filtered(
                 codex_dir,
                 query.as_deref(),
                 limit.unwrap_or(50),
                 rebuild.unwrap_or(false),
+                full_text.unwrap_or(false),
+                archive.as_deref().unwrap_or("all"),
+                request_id.as_deref(),
             )
             .map_err(|error| error.to_string())
     })
@@ -1217,6 +1225,24 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_codex_settings,
+            save_codex_settings,
+            apply_codex_settings,
+            codex_tools_snapshot,
+            codex_tools_start,
+            codex_tools_task,
+            codex_tools_cancel,
+            runtime_preferences,
+            save_runtime_preferences,
+            probe_account_proxy,
+            check_ssh_target,
+            preview_ssh_sync,
+            apply_ssh_sync,
+            rollback_ssh_sync,
+            ssh_sync_history,
+            get_quota_history,
+            get_session_content,
+            cancel_session_search,
             get_status,
             get_model_matrix,
             get_api_service_snapshot,

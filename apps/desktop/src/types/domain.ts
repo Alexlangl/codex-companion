@@ -3,10 +3,13 @@ export type ProviderViewMode = "compact" | "cards";
 export type ProviderLaunchMode = "auto" | "direct" | "relay";
 export type ProviderKind = "official_codex" | "openai_compatible" | "relay_provider";
 export type GroupPolicy = "priority_fallback" | "round_robin" | "random" | "weighted" | "least_loaded" | "manual";
-export type TerminalKind = "auto" | "terminal" | "i_term2" | "power_shell" | "pwsh" | "windows_terminal" | "cmd" | "shell";
+export type TerminalKind = "auto" | "terminal" | "i_term2" | "power_shell" | "pwsh" | "windows_terminal" | "cmd" | "shell" | "ghostty" | "oxide_term" | "gnome_terminal" | "konsole" | "xfce_terminal" | "ptyxis" | "gnome_console" | "terminator" | "wez_term" | "foot" | "xdg_terminal";
 
 export interface AccountPolicy {
   excludedModels: string[];
+  serviceTier?: "default" | "priority" | "flex" | null;
+  maxConcurrency?: number | null;
+  manualQuotaRefresh?: boolean;
   quotaReserve?: { hourlyThresholdPercent: number; weeklyThresholdPercent: number } | null;
 }
 
@@ -267,6 +270,8 @@ export interface ProviderAccountInfo {
   quotaPercent?: number | null;
   quotaResetAt?: string | null;
   quotaWindows?: ProviderQuotaWindow[];
+  modelQuotaWindows?: Record<string, ProviderQuotaWindow[]>;
+  quotaUpdatedAt?: Record<string, string>;
   usageTotal?: number | null;
   usageUsed?: number | null;
   usageAvailable?: number | null;
@@ -274,7 +279,7 @@ export interface ProviderAccountInfo {
   lastRefreshAt?: string | null;
 }
 
-export type ProviderUsageQueryTemplate = "general" | "new_api" | "open_router" | "custom";
+export type ProviderUsageQueryTemplate = "general" | "new_api" | "api88" | "open_router" | "custom";
 
 export interface ProviderUsageQuery {
   template: ProviderUsageQueryTemplate;
@@ -462,6 +467,8 @@ export interface TokenUsageSummary {
   byDay: TokenUsageBucket[];
   byModel: TokenUsageBucket[];
   byProvider: TokenUsageBucket[];
+  byDayProvider?: { day: string; providerId: string; usage: TokenUsageBucket }[];
+  byDayHour?: { day: string; hour: number; usage: TokenUsageBucket }[];
   recentEvents: TokenUsageEvent[];
 }
 
@@ -477,6 +484,7 @@ export interface TokenUsageQuery extends TokenUsageDateRange {
 }
 
 export interface TokenUsageBucket {
+  firstResponseMedianMs?: number | null;
   key: string;
   events: number;
   inputTokens: number;
@@ -499,6 +507,10 @@ export interface TokenCostBreakdown {
 }
 
 export interface TokenUsageEvent {
+  requestId?: string | null;
+  costMultiplier?: string | null;
+  firstResponseMs?: number | null;
+  latencyMs?: number | null;
   eventId?: string | null;
   timestamp?: string | null;
   sessionId?: string | null;
@@ -535,6 +547,7 @@ export interface ApiKeyProviderUpdate {
   providerName: string;
   kind: Extract<ProviderKind, "openai_compatible" | "relay_provider">;
   baseUrl: string;
+  azureApiKey?: boolean | null;
   websocketUrl?: string | null;
   apiKey?: string | null;
   envVar?: string | null;
@@ -622,6 +635,7 @@ export interface GroupUpsert {
 }
 
 export interface CliLaunchRequest {
+  codexDir?: string | null;
   workingDirectory: string;
   fallbackWorkingDirectories?: string[];
   terminal: TerminalKind;

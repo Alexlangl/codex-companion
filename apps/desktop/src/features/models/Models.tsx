@@ -14,6 +14,7 @@ import { Badge, IconButton } from "../../components/ui";
 import { getModelMatrix } from "../../lib/api";
 import { userFacingError } from "../../lib/errors";
 import { formatTime } from "../../lib/format";
+import { ModelSettings } from "./ModelSettings";
 import type {
   ModelMatrixModel,
   ModelMatrixSnapshot,
@@ -36,6 +37,10 @@ const filterLabels: Record<MatrixFilter, string> = {
 };
 
 export function Models({ active }: ModelsProps) {
+  return <div className="model-matrix-stack"><ModelSettings active={active} /><ModelMatrix active={active} /></div>;
+}
+
+function ModelMatrix({ active }: ModelsProps) {
   const [snapshot, setSnapshot] = useState<ModelMatrixSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

@@ -6,8 +6,10 @@ import { compactPath, formatTime, formatTokens } from "../../lib/format";
 import { userFacingError } from "../../lib/errors";
 import { providerAccountTitle } from "../../lib/provider-display";
 import { getTokenUsageSyncStatus } from "../../lib/token-usage-api";
+import { isCompleteUsageDateTime as completeDateTime, localUsageBoundary } from "../../lib/usage-dates";
 import { SettingsDialog } from "../../components/SettingsDialog";
 import { PricingEditor } from "./PricingEditor";
+import { UsageCharts } from "./UsageCharts";
 import type {
   CompanionStatus,
   TokenUsageBucket,
@@ -60,6 +62,8 @@ export function TokenStats({
   const [stats, setStats] = useState<TokenUsageSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [todayKey, setTodayKey] = useState(() => localDateTimeWithOffset(0, "start"));
+  const [dateDraft, setDateDraft] = useState<{ start?: string; end?: string }>({});
   const [error, setError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<TokenUsageSyncStatus | null>(
     null,
@@ -77,9 +81,10 @@ export function TokenStats({
   const hasStats = stats !== null;
   const dateRange = useMemo(
     () => dateRangeForPreset(rangePreset, customStartTime, customEndTime),
-    [customEndTime, customStartTime, rangePreset],
+    [customEndTime, customStartTime, rangePreset, todayKey],
   );
-  const dateRangeError = validateDateRange(
+  const incompleteDateDraft = rangePreset === "custom" && Object.values(dateDraft).some((value) => !completeDateTime(value));
+  const dateRangeError = incompleteDateDraft ? "请输入 2000～2100 年之间的完整有效日期和时间。" : validateDateRange(
     rangePreset,
     customStartTime,
     customEndTime,
@@ -107,6 +112,15 @@ export function TokenStats({
   useEffect(() => {
     saveUsageFilterState(filters);
   }, [filters]);
+
+  useEffect(() => {
+    if (!active) return;
+    const updateDay = () => setTodayKey(localDateTimeWithOffset(0, "start"));
+    updateDay();
+    const timer = window.setInterval(updateDay, 60_000);
+    window.addEventListener("focus", updateDay);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", updateDay); };
+  }, [active]);
 
   const load = useCallback(
     async (mode: "manual" | "silent" | "rebuild" = "manual") => {
@@ -234,8 +248,10 @@ export function TokenStats({
   }
 
   function handleRangeChange(event: ChangeEvent<HTMLInputElement>): void {
-    const nextRange = event.target.value as UsageRangePreset;
+    const nextRange = event.target.value;
+    if (!isUsageRangePreset(nextRange)) return;
     setFilters((current) => ({ ...current, rangePreset: nextRange }));
+    setDateDraft({});
     setError(null);
   }
 
@@ -250,6 +266,8 @@ export function TokenStats({
     event: ChangeEvent<HTMLInputElement>,
   ): void {
     const nextStartTime = event.target.value;
+    setDateDraft((current) => ({ ...current, start: nextStartTime }));
+    if (!completeDateTime(nextStartTime)) return;
     setFilters((current) => ({ ...current, customStartTime: nextStartTime }));
     setError(null);
   }
@@ -258,6 +276,8 @@ export function TokenStats({
     event: ChangeEvent<HTMLInputElement>,
   ): void {
     const nextEndTime = event.target.value;
+    setDateDraft((current) => ({ ...current, end: nextEndTime }));
+    if (!completeDateTime(nextEndTime)) return;
     setFilters((current) => ({ ...current, customEndTime: nextEndTime }));
     setError(null);
   }
@@ -278,6 +298,16 @@ export function TokenStats({
     setError(null);
   }
 
+  function fixDateRange(start: string, end: string) {
+    setDateDraft({});
+    setFilters((current) => ({ ...current, rangePreset: "custom", customStartTime: start, customEndTime: end }));
+  }
+
+  function followToday() {
+    setDateDraft({});
+    setFilters((current) => ({ ...current, rangePreset: "today" }));
+  }
+
   return (
     <div className="usage-page">
       <section className="usage-overview" aria-labelledby="usage-title">
@@ -289,7 +319,7 @@ export function TokenStats({
           <div className="actions">
             <SettingsDialog
               title="模型定价"
-              description="管理模型价格与账号成本倍率，保存后重新计算本地估算。"
+              description="管理模型价格与账号成本倍率。新请求保留开始时的倍率；旧记录缺少请求快照时沿用当前倍率估算。"
             >
               <PricingEditor
                 active={active}
@@ -330,6 +360,8 @@ export function TokenStats({
               ))}
             </div>
           </fieldset>
+          {rangePreset !== "all" && rangePreset !== "custom" ? <Button variant="secondary" disabled={loading} onClick={() => fixDateRange(dateRange.startDate ?? customStartTime, dateRange.endDate ?? customEndTime)}>固定当前日期范围</Button> : null}
+          {rangePreset === "custom" ? <Button variant="secondary" disabled={loading} onClick={followToday}>跟随今天</Button> : null}
           {rangePreset === "custom" ? (
             <div className="usage-custom-dates">
               <Field label="开始时间">
@@ -339,11 +371,12 @@ export function TokenStats({
                   }
                   aria-invalid={Boolean(dateRangeError)}
                   disabled={loading}
-                  max={customEndTime || undefined}
+                  min="2000-01-01T00:00:00"
+                  max={customEndTime || "2100-12-31T23:59:59"}
                   onChange={handleCustomStartDateChange}
                   step={1}
                   type="datetime-local"
-                  value={customStartTime}
+                  value={dateDraft.start ?? customStartTime}
                 />
               </Field>
               <Field label="结束时间">
@@ -353,11 +386,12 @@ export function TokenStats({
                   }
                   aria-invalid={Boolean(dateRangeError)}
                   disabled={loading}
-                  min={customStartTime || undefined}
+                  min={customStartTime || "2000-01-01T00:00:00"}
+                  max="2100-12-31T23:59:59"
                   onChange={handleCustomEndDateChange}
                   step={1}
                   type="datetime-local"
-                  value={customEndTime}
+                  value={dateDraft.end ?? customEndTime}
                 />
               </Field>
             </div>
@@ -541,6 +575,8 @@ export function TokenStats({
         ) : null}
       </section>
 
+      <UsageCharts buckets={stats?.byDay ?? []} dailyProviders={stats?.byDayProvider ?? []} hourly={stats?.byDayHour ?? []} providerLabel={(id) => usageProviderLabel(status, id)} onSelectDay={(day) => fixDateRange(`${day}T00:00:00`, `${day}T23:59:59`)} onSelectRange={(start, end) => fixDateRange(`${start}T00:00:00`, `${end}T23:59:59`)} />
+
       <details className="usage-recent-events">
         <summary>
           最近 Token 事件 <span>{stats?.recentEvents.length ?? 0} 条</span>
@@ -570,6 +606,7 @@ export function TokenStats({
                       {tokenEventBreakdown(event)} · 缓存命中{" "}
                       {cacheHitRate(event)} · {formatEventCost(event)}
                     </small>
+                    <small className="usage-turn-metrics">{turnMetrics(event)}</small>
                   </div>
                 </div>
               ))}
@@ -753,6 +790,21 @@ function BucketTable({
   label: string;
   labelForKey?: (key: string) => string;
 }) {
+  const [sort, setSort] = useState<{ key: BucketSortKey; descending: boolean }>({ key: "totalTokens", descending: true });
+  const sorted = [...buckets].sort((left, right) => {
+    const a = bucketSortValue(left, sort.key, labelForKey);
+    const b = bucketSortValue(right, sort.key, labelForKey);
+    if (a === null && b === null) return left.key.localeCompare(right.key);
+    if (a === null) return 1;
+    if (b === null) return -1;
+    const order = typeof a === "string" && typeof b === "string" ? a.localeCompare(b) : Number(a) - Number(b);
+    return (sort.descending ? -order : order) || left.key.localeCompare(right.key);
+  });
+  const columns: { key: BucketSortKey; label: string }[] = [
+    { key: "key", label }, { key: "totalTokens", label: "总 Token" }, { key: "cacheRate", label: "缓存命中率" },
+    { key: "inputTokens", label: "新输入" }, { key: "cachedInputTokens", label: "缓存读取" }, { key: "cacheWriteInputTokens", label: "缓存写入" },
+    { key: "outputTokens", label: "输出" }, { key: "firstResponse", label: "首响中位数" }, { key: "cost", label: "估算成本" },
+  ];
   if (buckets.length === 0)
     return <p className="empty">当前筛选范围内暂无统计数据。</p>;
   return (
@@ -768,18 +820,20 @@ function BucketTable({
         </caption>
         <thead>
           <tr>
-            <th scope="col">{label}</th>
-            <th scope="col">总 Token</th>
-            <th scope="col">缓存命中率</th>
-            <th scope="col">新输入</th>
-            <th scope="col">缓存读取</th>
-            <th scope="col">缓存写入</th>
-            <th scope="col">输出</th>
-            <th scope="col">估算成本</th>
+            {columns.map((column) => {
+              let direction: "none" | "descending" | "ascending" = "none";
+              let indicator = " ↕";
+              if (sort.key === column.key) { direction = sort.descending ? "descending" : "ascending"; indicator = sort.descending ? " ↓" : " ↑"; }
+              return <th scope="col" key={column.key} aria-sort={direction}>
+                <button type="button" className="usage-sort-button" onClick={() => setSort((current) => ({ key: column.key, descending: current.key === column.key ? !current.descending : column.key !== "key" }))}>
+                  {column.label}{indicator}
+                </button>
+              </th>;
+            })}
           </tr>
         </thead>
         <tbody>
-          {buckets.map((bucket) => (
+          {sorted.map((bucket) => (
             <tr key={bucket.key}>
               <th scope="row">
                 {labelForKey(bucket.key)}
@@ -796,6 +850,7 @@ function BucketTable({
               <td>{formatTokens(bucket.cachedInputTokens)}</td>
               <td>{formatTokens(bucket.cacheWriteInputTokens)}</td>
               <td>{formatTokens(bucket.outputTokens)}</td>
+              <td>{bucket.firstResponseMedianMs == null ? "—" : `${(bucket.firstResponseMedianMs / 1000).toFixed(2)}s`}</td>
               <td>{formatBucketCost(bucket)}</td>
             </tr>
           ))}
@@ -803,6 +858,25 @@ function BucketTable({
       </table>
     </div>
   );
+}
+
+type BucketSortKey = "key" | "totalTokens" | "cacheRate" | "inputTokens" | "cachedInputTokens" | "cacheWriteInputTokens" | "outputTokens" | "firstResponse" | "cost";
+function bucketSortValue(bucket: TokenUsageBucket, key: BucketSortKey, label: (key: string) => string): string | number | null {
+  if (key === "key") return label(bucket.key);
+  if (key === "cost") return bucket.pricedEvents === 0 && bucket.unpricedEvents > 0 ? null : Number(bucket.cost.totalUsd);
+  if (key === "firstResponse") return bucket.firstResponseMedianMs ?? null;
+  if (key === "cacheRate") { const input = bucket.inputTokens + bucket.cachedInputTokens + bucket.cacheWriteInputTokens; return input > 0 ? bucket.cachedInputTokens / input : null; }
+  return bucket[key];
+}
+
+function turnMetrics(event: TokenUsageEvent): string {
+  const values: string[] = [];
+  if (event.firstResponseMs != null) values.push(`首响 ${(event.firstResponseMs / 1000).toFixed(2)}s`);
+  if (event.latencyMs != null) values.push(`总耗时 ${(event.latencyMs / 1000).toFixed(2)}s`);
+  if (event.firstResponseMs != null && event.latencyMs != null && event.latencyMs - event.firstResponseMs >= 100 && event.outputTokens > 0) values.push(`${(event.outputTokens * 1000 / (event.latencyMs - event.firstResponseMs)).toFixed(1)} Token/s`);
+  if (event.costMultiplier != null) values.push(`${event.requestId ? "请求时倍率" : "直连倍率"} ×${event.costMultiplier}`);
+  if (event.requestId) values.push(`请求 ${event.requestId}`);
+  return values.join(" · ") || "旧记录未保存请求计时与倍率快照";
 }
 
 function dateRangeForPreset(
@@ -860,20 +934,7 @@ function localDateTimeWithOffset(
   dayOffset: number,
   boundary: "start" | "end",
 ): string {
-  const date = new Date();
-  date.setDate(date.getDate() + dayOffset);
-  if (boundary === "start") {
-    date.setHours(0, 0, 0, 0);
-  } else {
-    date.setHours(23, 59, 59, 999);
-  }
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hour = String(date.getHours()).padStart(2, "0");
-  const minute = String(date.getMinutes()).padStart(2, "0");
-  const second = String(date.getSeconds()).padStart(2, "0");
-  return `${year}-${month}-${day}T${hour}:${minute}:${second}`;
+  return localUsageBoundary(new Date(), dayOffset, boundary);
 }
 
 function loadUsageFilterState(defaultCodexDir: string): UsageFilterState {
@@ -939,10 +1000,11 @@ function stringPreference(value: unknown, fallback: string): string {
 
 function dateTimePreference(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(value)
+  return completeDateTime(value)
     ? value
     : fallback;
 }
+
 
 function includeSelectedOption(options: string[], selected: string): string[] {
   if (!selected || options.includes(selected)) return options;

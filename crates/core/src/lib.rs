@@ -1,7 +1,13 @@
+mod azure;
+pub use azure::{
+    authorize_provider_request, provider_uses_azure_api_key, validate_azure_api_base_url,
+};
 mod account_policy;
 mod auth;
 pub use account_policy::*;
+mod codex_settings;
 mod constants;
+pub use codex_settings::*;
 mod diagnostics;
 mod error;
 mod events;
@@ -15,6 +21,8 @@ pub use model_capabilities::{
 mod paths;
 mod private_file;
 mod provider_url;
+pub mod quota_observation;
+pub mod runtime_preferences;
 mod store;
 mod types;
 
@@ -40,4 +48,7 @@ pub use store::{ensure_default_group, ConfigStore};
 pub use types::*;
 
 mod usage_attribution;
-pub use usage_attribution::{apply_usage_attribution, record_usage_attribution};
+pub use usage_attribution::{
+    apply_usage_attribution, record_request_billing_finish, record_request_billing_start,
+    record_usage_attribution,
+};

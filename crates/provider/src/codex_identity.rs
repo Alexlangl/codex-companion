@@ -116,10 +116,17 @@ pub(crate) async fn refresh_remote_version(
     return last;
     #[cfg(not(test))]
     {
-        let result = fetch_version(
-            "https://raw.githubusercontent.com/jlcodes99/cockpit-tools/main/remote-config.json",
-        )
-        .await
+        let store = codex_companion_core::ConfigStore::new(directory.join("config.json"));
+        let result = match codex_companion_core::runtime_preferences::provider_http_client_builder(
+            &store, "",
+        ) {
+            Ok(builder) => fetch_version_with_builder(
+                "https://raw.githubusercontent.com/jlcodes99/cockpit-tools/main/remote-config.json",
+                builder,
+            )
+            .await,
+            Err(_) => None,
+        }
         .or(last);
         let cache =
             serde_json::json!({"version":result, "checkedAt":chrono::Utc::now().timestamp()});
@@ -129,8 +136,12 @@ pub(crate) async fn refresh_remote_version(
     }
 }
 
+#[cfg(test)]
 async fn fetch_version(url: &str) -> Option<String> {
-    let client = codex_companion_core::http_client_builder()
+    fetch_version_with_builder(url, codex_companion_core::http_client_builder()).await
+}
+async fn fetch_version_with_builder(url: &str, builder: reqwest::ClientBuilder) -> Option<String> {
+    let client = builder
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?;

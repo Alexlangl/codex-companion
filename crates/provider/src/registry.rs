@@ -114,6 +114,27 @@ pub fn update_api_key_provider(
         ));
     }
 
+    let azure_api_key = input.azure_api_key.unwrap_or_else(|| {
+        existing
+            .account
+            .as_ref()
+            .and_then(|account| account.auth_mode.as_deref())
+            == Some("azure_api_key")
+    });
+    if azure_api_key {
+        codex_companion_core::validate_azure_api_base_url(&base_url)?;
+        if input.websocket_url.is_some() {
+            return Err(CompanionError::InvalidConfig(
+                "Azure v1 预设使用 HTTPS Responses，请清空自定义 WebSocket 地址".into(),
+            ));
+        }
+        if existing.model_map.is_empty() {
+            return Err(CompanionError::InvalidConfig(
+                "请用 Azure 预设创建 GPT 模型与部署名称映射后再启用 Azure 模式".into(),
+            ));
+        }
+    }
+
     let mut auth_ref = existing.auth_ref.clone();
     let mut direct_auth_ref = existing.direct_auth_ref.clone();
     let api_key_credential_path = managed_api_key_credential_path(store, &input.id);
@@ -162,6 +183,14 @@ pub fn update_api_key_provider(
     if let Some(provider_display_name) = provider_display_name {
         account.email = Some(provider_display_name);
     }
+    account.auth_mode = Some(
+        if azure_api_key {
+            "azure_api_key"
+        } else {
+            "apikey"
+        }
+        .into(),
+    );
     account.display_name = Some(provider_name.clone());
     account.subscription_type = Some("API Key".to_string());
 
@@ -241,6 +270,9 @@ pub(crate) fn prepare_usage_query_update(
         .and_then(normalize_non_empty)
         .unwrap_or_else(|| provider_base_url.to_string());
     validate_base_url(&base_url)?;
+    if update.template == codex_companion_core::ProviderUsageQueryTemplate::Api88 {
+        crate::account_refresh::api88_usage_url(&base_url)?;
+    }
     let existing_credentials = read_usage_query_credentials(&credential_path);
     let api_key = update
         .api_key
@@ -436,6 +468,55 @@ mod tests {
     }
 
     #[test]
+    fn azure_profile_update_preserves_opt_in_and_requires_explicit_disable_for_external_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(temp.path().join("config.json"));
+        let mut input = provider("azure");
+        input.base_url = "https://fixture.openai.azure.com/openai/v1".into();
+        input.auth_ref = Some("env:AZURE_FIXTURE_KEY".into());
+        input
+            .model_map
+            .insert("gpt-6.2-sol".into(), "deployment".into());
+        input.account = Some(ProviderAccountInfo {
+            auth_mode: Some("azure_api_key".into()),
+            ..Default::default()
+        });
+        add_provider(&store, input).unwrap();
+        let update = ApiKeyProviderUpdate {
+            id: "azure".into(),
+            provider_display_name: None,
+            provider_name: "Azure".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            base_url: "https://ordinary.example/v1".into(),
+            azure_api_key: None,
+            websocket_url: None,
+            api_key: None,
+            env_var: None,
+            refresh_interval_seconds: 60,
+            usage_query: None,
+        };
+        assert!(update_api_key_provider(&store, update.clone()).is_err());
+        assert!(codex_companion_core::provider_uses_azure_api_key(
+            &store.load().unwrap().providers["azure"]
+        ));
+        let switched = update_api_key_provider(
+            &store,
+            ApiKeyProviderUpdate {
+                azure_api_key: Some(false),
+                ..update
+            },
+        )
+        .unwrap();
+        assert!(!codex_companion_core::provider_uses_azure_api_key(
+            &switched
+        ));
+        assert_eq!(
+            switched.account.unwrap().auth_mode.as_deref(),
+            Some("apikey")
+        );
+    }
+
+    #[test]
     fn add_provider_does_not_auto_join_default_group() {
         let temp = tempfile::tempdir().expect("tempdir");
         let store = ConfigStore::new(temp.path().join("config.json"));
@@ -495,6 +576,7 @@ mod tests {
                 provider_display_name: Some("api-key-demo".to_string()),
                 provider_name: "PPTOKEN".to_string(),
                 kind: ProviderKind::RelayProvider,
+                azure_api_key: None,
                 base_url: "https://cn.pptoken.cc/v1".to_string(),
                 websocket_url: None,
                 api_key: Some("sk-secret".to_string()),
@@ -545,6 +627,7 @@ mod tests {
                 provider_display_name: Some("api-key-demo".to_string()),
                 provider_name: "PPTOKEN".to_string(),
                 kind: ProviderKind::RelayProvider,
+                azure_api_key: None,
                 base_url: "https://cn.pptoken.cc/v1".to_string(),
                 websocket_url: None,
                 api_key: None,
@@ -589,6 +672,7 @@ mod tests {
                 provider_display_name: None,
                 provider_name: "Configured Usage".to_string(),
                 kind: ProviderKind::RelayProvider,
+                azure_api_key: None,
                 base_url: "https://api.example.com/v1/responses".to_string(),
                 websocket_url: None,
                 api_key: Some("sk-test".to_string()),
@@ -657,6 +741,7 @@ mod tests {
                 provider_display_name: None,
                 provider_name: "Configured Usage".to_string(),
                 kind: ProviderKind::RelayProvider,
+                azure_api_key: None,
                 base_url: "https://api.example.com/v1/responses".to_string(),
                 websocket_url: None,
                 api_key: None,
@@ -690,6 +775,7 @@ mod tests {
                 provider_display_name: None,
                 provider_name: "Configured Usage".to_string(),
                 kind: ProviderKind::RelayProvider,
+                azure_api_key: None,
                 base_url: "https://api.example.com/v1/responses".to_string(),
                 websocket_url: None,
                 api_key: None,

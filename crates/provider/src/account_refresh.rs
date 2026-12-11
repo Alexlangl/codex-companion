@@ -1,5 +1,5 @@
 use crate::auth::resolve_auth_token;
-use crate::codex_oauth::ensure_codex_auth_snapshot_detailed;
+use crate::codex_oauth::ensure_codex_auth_snapshot_detailed_with_client;
 use crate::http::read_response_bytes_limited;
 use crate::types::ProviderUsageQueryTestInput;
 use chrono::{DateTime, Local, Utc};
@@ -132,6 +132,14 @@ pub(crate) async fn refresh_official_codex_account_detailed(
     provider: &ProviderConfig,
     client_version: Option<&str>,
 ) -> std::result::Result<ProviderAccountInfo, OfficialAccountRefreshError> {
+    refresh_official_codex_account_with_builder(provider, client_version, http_client_builder())
+        .await
+}
+pub(crate) async fn refresh_official_codex_account_with_builder(
+    provider: &ProviderConfig,
+    client_version: Option<&str>,
+    builder: reqwest::ClientBuilder,
+) -> std::result::Result<ProviderAccountInfo, OfficialAccountRefreshError> {
     if provider.kind != ProviderKind::OfficialCodex {
         return Err(CompanionError::InvalidConfig(format!(
             "provider {} 不是 Codex 官方账号",
@@ -140,19 +148,19 @@ pub(crate) async fn refresh_official_codex_account_detailed(
         .into());
     }
 
-    let auth = ensure_codex_auth_snapshot_detailed(provider)
-        .await
-        .map_err(|error| OfficialAccountRefreshError {
-            status: error.status,
-            message: error.message,
-            retry_after_seconds: error.retry_after_seconds,
-        })?;
-    let client = http_client_builder()
+    let client = builder
         .timeout(DEFAULT_USAGE_HTTP_TIMEOUT)
         .connect_timeout(DEFAULT_USAGE_CONNECT_TIMEOUT)
         .build()
         .map_err(|source| {
             CompanionError::InvalidConfig(format!("创建 Codex 额度客户端失败: {source}"))
+        })?;
+    let auth = ensure_codex_auth_snapshot_detailed_with_client(provider, &client)
+        .await
+        .map_err(|error| OfficialAccountRefreshError {
+            status: error.status,
+            message: error.message,
+            retry_after_seconds: error.retry_after_seconds,
         })?;
     let auth_account_id = auth.account_id.as_deref().and_then(normalize_optional);
     let account_id = preferred_official_account_id(provider, auth.account_id.as_deref());
@@ -243,21 +251,39 @@ pub async fn refresh_api_key_usage(
         .or_else(|| Some("API Key".to_string()));
     account.subscription_status = Some("连接正常".to_string());
 
-    if let Some(query) = account.usage_query.clone() {
-        let client = http_client_builder()
-            .timeout(std::time::Duration::from_secs(
-                query.timeout_seconds.clamp(2, 30),
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| {
-                CompanionError::InvalidConfig(format!("创建余量查询客户端失败: {source}"))
-            })?;
+    let query = account.usage_query.clone().or_else(|| {
+        Url::parse(provider.base_url.trim())
+            .ok()
+            .filter(api88_host)
+            .map(|_| codex_companion_core::ProviderUsageQuery {
+                template: ProviderUsageQueryTemplate::Api88,
+                base_url: provider.base_url.clone(),
+                script: String::new(),
+                timeout_seconds: 15,
+            })
+    });
+    if let Some(query) = query {
+        let client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+            &codex_companion_core::ConfigStore::new(data_dir.join("config.json")),
+            &provider.id,
+        )?
+        .timeout(std::time::Duration::from_secs(
+            query.timeout_seconds.clamp(2, 30),
+        ))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|source| {
+            CompanionError::InvalidConfig(format!("创建余量查询客户端失败: {source}"))
+        })?;
         let mut credentials = load_usage_query_credentials(data_dir, &provider.id)?;
         if credentials.api_key.as_deref().is_none_or(str::is_empty) {
             credentials.api_key = resolve_auth_token(provider);
         }
-        let value = fetch_configured_usage(&client, &query, &credentials).await?;
+        let relay = codex_companion_core::ConfigStore::new(data_dir.join("config.json"))
+            .load()?
+            .relay;
+        let value =
+            fetch_configured_usage_with_relay(&client, &query, &credentials, Some(&relay)).await?;
         apply_configured_usage_to_account(&mut account, &value)?;
         account.last_refresh_at = Some(Utc::now().to_rfc3339());
         return Ok(account);
@@ -266,13 +292,14 @@ pub async fn refresh_api_key_usage(
     let token = resolve_auth_token(provider).ok_or_else(|| {
         CompanionError::InvalidConfig(format!("provider {} 缺少 API key", provider.id))
     })?;
-    let client = http_client_builder()
-        .timeout(DEFAULT_USAGE_HTTP_TIMEOUT)
-        .connect_timeout(DEFAULT_USAGE_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|source| {
-            CompanionError::InvalidConfig(format!("创建余量查询客户端失败: {source}"))
-        })?;
+    let client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+        &codex_companion_core::ConfigStore::new(data_dir.join("config.json")),
+        &provider.id,
+    )?
+    .timeout(DEFAULT_USAGE_HTTP_TIMEOUT)
+    .connect_timeout(DEFAULT_USAGE_CONNECT_TIMEOUT)
+    .build()
+    .map_err(|source| CompanionError::InvalidConfig(format!("创建余量查询客户端失败: {source}")))?;
     let mut last_error = None;
     for usage_url in api_usage_endpoints(&provider.base_url) {
         match fetch_api_usage(&client, &usage_url, &token).await {
@@ -330,6 +357,7 @@ const USAGE_SCRIPT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const USAGE_SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub fn usage_query_preset(template: ProviderUsageQueryTemplate) -> String {
     match template {
+        ProviderUsageQueryTemplate::Api88 => String::new(),
         ProviderUsageQueryTemplate::General | ProviderUsageQueryTemplate::Custom => r#"({
   request: {
     url: "{{baseUrl}}/user/balance",
@@ -399,19 +427,97 @@ pub fn usage_query_preset(template: ProviderUsageQueryTemplate) -> String {
     }
 }
 
+#[cfg(test)]
 async fn fetch_configured_usage(
     client: &reqwest::Client,
     query: &codex_companion_core::ProviderUsageQuery,
     credentials: &UsageQueryCredentials,
 ) -> Result<serde_json::Value> {
+    fetch_configured_usage_with_relay(client, query, credentials, None).await
+}
+
+async fn fetch_configured_usage_with_relay(
+    client: &reqwest::Client,
+    query: &codex_companion_core::ProviderUsageQuery,
+    credentials: &UsageQueryCredentials,
+    relay: Option<&codex_companion_core::RelayConfig>,
+) -> Result<serde_json::Value> {
+    if query.template == ProviderUsageQueryTemplate::Api88 {
+        return fetch_api88_usage(client, query, credentials).await;
+    }
     let script = if query.script.trim().is_empty() {
         usage_query_preset(query.template)
     } else {
         query.script.clone()
     };
-    let request = evaluate_usage_request(&script)?;
+    let (request_sender, request_receiver) = tokio::sync::oneshot::channel();
+    let (response_sender, response_receiver) = tokio::sync::oneshot::channel::<String>();
+    let worker = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let runtime = script_runtime()?;
+        let started = std::time::Instant::now();
+        let deadline = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            USAGE_SCRIPT_TIMEOUT.as_millis() as u64,
+        ));
+        let interrupt_deadline = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            started.elapsed().as_millis() as u64
+                > interrupt_deadline.load(std::sync::atomic::Ordering::Relaxed)
+        })));
+        let context = Context::full(&runtime)
+            .map_err(|e| CompanionError::InvalidConfig(format!("创建余额脚本上下文失败: {e}")))?;
+        context.with(|ctx| {
+            let error = |e: rquickjs::Error| {
+                CompanionError::InvalidConfig(format!("执行余额查询脚本失败: {e}"))
+            };
+            let config: rquickjs::Object = ctx.eval(script).map_err(error)?;
+            let request: rquickjs::Object = config.get("request").map_err(error)?;
+            let serialized = ctx
+                .json_stringify(request)
+                .map_err(error)?
+                .ok_or_else(|| CompanionError::InvalidConfig("余额查询 request 为空".into()))?
+                .to_string()
+                .map_err(error)?;
+            let request: UsageScriptRequest = serde_json::from_str(&serialized).map_err(|e| {
+                CompanionError::InvalidConfig(format!("余额查询 request 格式无效: {e}"))
+            })?;
+            request_sender
+                .send(request)
+                .map_err(|_| CompanionError::InvalidConfig("余额查询已取消".into()))?;
+            let response = response_receiver
+                .blocking_recv()
+                .map_err(|_| CompanionError::InvalidConfig("余额查询已取消".into()))?;
+            deadline.store(
+                started.elapsed().as_millis() as u64 + USAGE_SCRIPT_TIMEOUT.as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let extractor: Function = config.get("extractor").map_err(error)?;
+            let response = ctx.json_parse(response).map_err(error)?;
+            let value: rquickjs::Value = extractor.call((response,)).map_err(error)?;
+            let result = ctx
+                .json_stringify(value)
+                .map_err(error)?
+                .ok_or_else(|| CompanionError::InvalidConfig("余额查询结果为空".into()))?
+                .to_string()
+                .map_err(error)?;
+            serde_json::from_str(&result)
+                .map_err(|e| CompanionError::InvalidConfig(format!("余额查询结果格式无效: {e}")))
+        })
+    });
+    let request = match request_receiver.await {
+        Ok(request) => request,
+        Err(_) => {
+            return worker
+                .await
+                .map_err(|e| CompanionError::InvalidConfig(format!("余额脚本任务失败: {e}")))?
+        }
+    };
     let request = replace_usage_request_variables(request, query, credentials);
     validate_usage_request_url(&request.url, &query.base_url, query.template)?;
+    if relay.is_some_and(|relay| usage_request_targets_relay(&request.url, relay)) {
+        return Err(CompanionError::InvalidConfig(
+            "余额查询不能请求 Companion 自己的转发端口".into(),
+        ));
+    }
     let method = request.method.parse::<reqwest::Method>().map_err(|_| {
         CompanionError::InvalidConfig(format!("余额查询不支持请求方法 {}", request.method))
     })?;
@@ -445,7 +551,149 @@ async fn fetch_configured_usage(
     let response_value = serde_json::from_slice::<serde_json::Value>(&body).map_err(|source| {
         CompanionError::InvalidConfig(format!("解析余额查询响应失败: {source}"))
     })?;
-    evaluate_usage_extractor(&script, &response_value)
+    response_sender
+        .send(response_value.to_string())
+        .map_err(|_| CompanionError::InvalidConfig("余额脚本任务已结束".into()))?;
+    worker
+        .await
+        .map_err(|e| CompanionError::InvalidConfig(format!("余额脚本任务失败: {e}")))?
+}
+
+fn api88_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        ["88api.ai", "88api.net"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    })
+}
+
+pub(crate) fn api88_usage_url(base: &str) -> Result<Url> {
+    let base = Url::parse(base.trim())
+        .map_err(|_| CompanionError::InvalidConfig("88API Base URL 无效".into()))?;
+    if base.scheme() != "https"
+        || !api88_host(&base)
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err(CompanionError::InvalidConfig(
+            "88API 查询只允许不含凭据的 HTTPS 88api.ai、88api.net 或其子域名".into(),
+        ));
+    }
+    base.join("/api/usage/token/")
+        .map_err(|_| CompanionError::InvalidConfig("88API 查询地址无效".into()))
+}
+
+async fn fetch_api88_usage(
+    client: &reqwest::Client,
+    query: &codex_companion_core::ProviderUsageQuery,
+    credentials: &UsageQueryCredentials,
+) -> Result<serde_json::Value> {
+    // Validate before constructing a credential-bearing request. This template
+    // never executes user scripts or follows an endpoint supplied by the response.
+    let url = api88_usage_url(&query.base_url)?;
+    let key = credentials
+        .api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| CompanionError::InvalidConfig("88API 查询缺少推理 API Key".into()))?;
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| CompanionError::InvalidConfig(format!("88API 余额查询失败：{error}")))?;
+    let status = response.status();
+    let bytes = read_response_bytes_limited(response, USAGE_RESPONSE_LIMIT_BYTES)
+        .await
+        .map_err(|error| {
+            CompanionError::InvalidConfig(format!("88API 余额响应读取失败：{error}"))
+        })?;
+    if !status.is_success() {
+        return Err(CompanionError::InvalidConfig(format!(
+            "88API 余额接口返回 {status}"
+        )));
+    }
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| CompanionError::InvalidConfig("88API 余额响应不是有效 JSON".into()))?;
+    extract_api88_usage(&value)
+}
+
+fn api88_amount(value: &serde_json::Value, field: &str) -> Option<f64> {
+    let value = value.get(field)?;
+    let number = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?
+        / 500_000.0;
+    number.is_finite().then_some(number)
+}
+
+fn extract_api88_usage(body: &serde_json::Value) -> Result<serde_json::Value> {
+    let data = body
+        .get("data")
+        .filter(|data| {
+            body.get("code").and_then(serde_json::Value::as_bool) == Some(true) && data.is_object()
+        })
+        .ok_or_else(|| {
+            CompanionError::InvalidConfig("88API 未返回成功的余额数据，请检查 API Key 权限".into())
+        })?;
+    let wallet = match data.get("user_quota").filter(|value| !value.is_null()) {
+        Some(wallet) => Some(
+            api88_amount(wallet, "total_available")
+                .ok_or_else(|| CompanionError::InvalidConfig("88API 钱包余额缺失或无效".into()))?,
+        ),
+        None => None,
+    };
+    let limited = data
+        .get("unlimited_quota")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let (key_remaining, key_used, key_total) = if limited {
+        (
+            api88_amount(data, "total_available"),
+            api88_amount(data, "total_used"),
+            api88_amount(data, "total_granted"),
+        )
+    } else {
+        (None, None, None)
+    };
+    if wallet.is_none() && !limited {
+        return Err(CompanionError::InvalidConfig(
+            "请在 88API 控制台为此 Key 开启「允许查询用户额度」，以显示钱包余额".into(),
+        ));
+    }
+    if wallet.is_none() && key_remaining.is_none() && key_used.is_none() && key_total.is_none() {
+        return Err(CompanionError::InvalidConfig(
+            "88API Key 限额缺失或无效".into(),
+        ));
+    }
+    let mut labels = Vec::new();
+    if let Some(wallet) = wallet {
+        labels.push(format!("钱包 ¥{wallet:.4}"));
+    }
+    if limited {
+        let number = |value: Option<f64>| {
+            value
+                .map(|value| format!("¥{value:.4}"))
+                .unwrap_or_else(|| "未知".into())
+        };
+        labels.push(format!(
+            "Key 剩余 {} / 总额度 {} · 已用 {}",
+            number(key_remaining),
+            number(key_total),
+            number(key_used)
+        ));
+    }
+    Ok(serde_json::json!({
+        "planName":"88API", "unit":"CNY", "isValid":true,
+        "remaining":wallet.or(key_remaining),
+        "used":if wallet.is_some() {None} else {key_used},
+        "total":if wallet.is_some() {None} else {key_total},
+        "quotaLabel":labels.join("；"),
+        "api88Key":if limited {Some(serde_json::json!({"remaining":key_remaining,"used":key_used,"total":key_total}))} else {None},
+    }))
 }
 
 fn script_runtime() -> Result<Runtime> {
@@ -459,6 +707,7 @@ fn script_runtime() -> Result<Runtime> {
     Ok(runtime)
 }
 
+#[cfg(test)]
 fn evaluate_usage_request(script: &str) -> Result<UsageScriptRequest> {
     let runtime = script_runtime()?;
     let context = Context::full(&runtime).map_err(|source| {
@@ -486,44 +735,6 @@ fn evaluate_usage_request(script: &str) -> Result<UsageScriptRequest> {
     })
 }
 
-fn evaluate_usage_extractor(
-    script: &str,
-    response: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let runtime = script_runtime()?;
-    let context = Context::full(&runtime).map_err(|source| {
-        CompanionError::InvalidConfig(format!("创建余额查询脚本上下文失败: {source}"))
-    })?;
-    let response_json = serde_json::to_string(response).map_err(|source| {
-        CompanionError::InvalidConfig(format!("序列化余额查询响应失败: {source}"))
-    })?;
-    let result_json = context.with(|ctx| {
-        let config: rquickjs::Object = ctx.eval(script).map_err(|source| {
-            CompanionError::InvalidConfig(format!("解析余额查询脚本失败: {source}"))
-        })?;
-        let extractor: Function = config.get("extractor").map_err(|source| {
-            CompanionError::InvalidConfig(format!("余额查询脚本缺少 extractor: {source}"))
-        })?;
-        let response = ctx.json_parse(response_json).map_err(|source| {
-            CompanionError::InvalidConfig(format!("注入余额查询响应失败: {source}"))
-        })?;
-        let result: rquickjs::Value = extractor.call((response,)).map_err(|source| {
-            CompanionError::InvalidConfig(format!("执行余额查询 extractor 失败: {source}"))
-        })?;
-        ctx.json_stringify(result)
-            .map_err(|source| {
-                CompanionError::InvalidConfig(format!("序列化余额查询结果失败: {source}"))
-            })?
-            .ok_or_else(|| CompanionError::InvalidConfig("余额查询结果为空".to_string()))?
-            .get::<String>()
-            .map_err(|source| {
-                CompanionError::InvalidConfig(format!("读取余额查询结果失败: {source}"))
-            })
-    })?;
-    serde_json::from_str(&result_json)
-        .map_err(|source| CompanionError::InvalidConfig(format!("余额查询结果格式无效: {source}")))
-}
-
 fn replace_usage_request_variables(
     mut request: UsageScriptRequest,
     query: &codex_companion_core::ProviderUsageQuery,
@@ -539,11 +750,23 @@ fn replace_usage_request_variables(
         ),
         ("{{userId}}", credentials.user_id.as_deref().unwrap_or("")),
     ];
-    let replace = |mut value: String| {
-        for (placeholder, replacement) in replacements {
-            value = value.replace(placeholder, replacement);
+    let replace = |value: String| {
+        let mut result = String::new();
+        let mut rest = value.as_str();
+        while let Some((offset, placeholder, replacement)) = replacements
+            .iter()
+            .filter_map(|(placeholder, replacement)| {
+                rest.find(placeholder)
+                    .map(|offset| (offset, *placeholder, *replacement))
+            })
+            .min_by_key(|(offset, _, _)| *offset)
+        {
+            result.push_str(&rest[..offset]);
+            result.push_str(replacement);
+            rest = &rest[offset + placeholder.len()..];
         }
-        value
+        result.push_str(rest);
+        result
     };
     request.url = replace(request.url);
     request.method = replace(request.method);
@@ -558,19 +781,36 @@ fn replace_usage_request_variables(
 
 fn usage_query_effective_base_url(query: &codex_companion_core::ProviderUsageQuery) -> String {
     match query.template {
-        ProviderUsageQueryTemplate::NewApi | ProviderUsageQueryTemplate::OpenRouter => {
-            Url::parse(query.base_url.trim())
-                .ok()
-                .and_then(|url| {
-                    let origin = url.origin().ascii_serialization();
-                    (origin != "null").then_some(origin)
-                })
-                .unwrap_or_else(|| query.base_url.trim().trim_end_matches('/').to_string())
-        }
+        ProviderUsageQueryTemplate::NewApi
+        | ProviderUsageQueryTemplate::OpenRouter
+        | ProviderUsageQueryTemplate::Api88 => Url::parse(query.base_url.trim())
+            .ok()
+            .and_then(|url| {
+                let origin = url.origin().ascii_serialization();
+                (origin != "null").then_some(origin)
+            })
+            .unwrap_or_else(|| query.base_url.trim().trim_end_matches('/').to_string()),
         ProviderUsageQueryTemplate::General | ProviderUsageQueryTemplate::Custom => {
             query.base_url.trim().trim_end_matches('/').to_string()
         }
     }
+}
+
+fn usage_request_targets_relay(
+    request_url: &str,
+    relay: &codex_companion_core::RelayConfig,
+) -> bool {
+    let Ok(url) = Url::parse(request_url) else {
+        return false;
+    };
+    if url.port_or_known_default() != Some(relay.port) {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host.trim_matches(['[', ']']) == relay.host.trim_matches(['[', ']'])
+    }) || matches!(url.host(),Some(Host::Ipv4(ip)) if ip.is_loopback() || ip.is_unspecified())
+        || matches!(url.host(),Some(Host::Ipv6(ip)) if ip.is_loopback() || ip.is_unspecified())
 }
 
 fn validate_usage_request_url(
@@ -677,14 +917,23 @@ pub async fn test_configured_usage_query(
             .unwrap_or_else(|| usage_query_preset(input.usage_query.template)),
         timeout_seconds: input.usage_query.timeout_seconds.clamp(2, 30),
     };
-    let client = http_client_builder()
+    let builder = match provider.as_ref() {
+        Some(provider) => codex_companion_core::runtime_preferences::provider_http_client_builder(
+            store,
+            &provider.id,
+        )?,
+        None => codex_companion_core::runtime_preferences::provider_http_client_builder(store, "")?,
+    };
+    let client = builder
         .timeout(std::time::Duration::from_secs(query.timeout_seconds))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|source| {
             CompanionError::InvalidConfig(format!("创建余额查询客户端失败: {source}"))
         })?;
-    let result = fetch_configured_usage(&client, &query, &credentials).await?;
+    let relay = store.load()?.relay;
+    let result =
+        fetch_configured_usage_with_relay(&client, &query, &credentials, Some(&relay)).await?;
     let mut account = ProviderAccountInfo::default();
     apply_configured_usage_to_account(&mut account, &result)?;
     account.last_refresh_at = Some(Utc::now().to_rfc3339());
@@ -738,13 +987,39 @@ fn apply_configured_usage_to_account(
     } else {
         "额度耗尽".to_string()
     });
-    account.quota_label = Some(format!("{unit} 余额"));
+    account.quota_label = Some(
+        value
+            .get("quotaLabel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{unit} 余额")),
+    );
     account.quota_percent = None;
     account.quota_reset_at = None;
     account.quota_windows.clear();
     account.usage_available = remaining;
     account.usage_used = used;
     account.usage_total = total;
+    if let Some(key) = value.get("api88Key").filter(|key| key.is_object()) {
+        let remaining = key.get("remaining").and_then(serde_json::Value::as_f64);
+        let total = key.get("total").and_then(serde_json::Value::as_f64);
+        if let Some(percent) = remaining
+            .zip(total)
+            .filter(|(_, total)| *total > 0.0)
+            .map(|(remaining, total)| (remaining / total * 100.0).clamp(0.0, 100.0))
+        {
+            account.quota_percent = Some(percent);
+            account.quota_windows.push(ProviderQuotaWindow {
+                label: "88API Key 限额".into(),
+                remaining_percent: percent,
+                reset_at: None,
+                window_minutes: None,
+            });
+        }
+        if remaining.is_some_and(|value| value <= 0.0) {
+            account.subscription_status = Some("Key 额度耗尽".into());
+        }
+    }
     Ok(())
 }
 
@@ -1187,6 +1462,34 @@ fn collect_account_records(value: &serde_json::Value) -> Vec<&serde_json::Value>
 }
 
 fn apply_usage_to_account(account: &mut ProviderAccountInfo, usage: UsageResponse) {
+    for additional in &usage.additional_rate_limits {
+        let Some(rate) = &additional.rate_limit else {
+            continue;
+        };
+        let Some(pool) = additional
+            .limit_name
+            .as_deref()
+            .or(additional.metered_feature.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let windows = [
+            window_summary("5h", rate.primary_window.as_ref()),
+            window_summary("Week", rate.secondary_window.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        codex_companion_core::quota_observation::merge_observation(
+            account,
+            &codex_companion_core::quota_observation::QuotaObservation {
+                pool: pool.to_lowercase(),
+                windows,
+            },
+            Utc::now(),
+        );
+    }
     if let Some(plan_type) = usage.plan_type.as_ref() {
         account.subscription_type = Some(plan_type.to_ascii_uppercase());
     }
@@ -1926,6 +2229,189 @@ fn get_path<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api88_wallet_and_limited_key_are_never_combined() {
+        let value = extract_api88_usage(&serde_json::json!({
+            "code": true, "data": {"user_quota":{"total_available":"12500000"},
+            "unlimited_quota":false, "total_available":"1000000", "total_used":4000000, "total_granted":"5000000"}
+        })).unwrap();
+        let mut account = ProviderAccountInfo::default();
+        apply_configured_usage_to_account(&mut account, &value).unwrap();
+        assert_eq!(account.usage_available, Some(25.0));
+        assert_eq!(account.usage_used, None);
+        assert_eq!(account.usage_total, None);
+        assert_eq!(account.quota_percent, Some(20.0));
+        let label = account.quota_label.unwrap();
+        assert!(label.contains("钱包 ¥25.0000"));
+        assert!(label.contains("Key 剩余 ¥2.0000 / 总额度 ¥10.0000 · 已用 ¥8.0000"));
+        assert_eq!(account.quota_windows[0].label, "88API Key 限额");
+        assert_eq!(
+            serde_json::to_string(&ProviderUsageQueryTemplate::Api88).unwrap(),
+            "\"api88\""
+        );
+    }
+
+    #[test]
+    fn api88_key_only_unlimited_and_invalid_numeric_cases_are_explicit() {
+        let value = extract_api88_usage(&serde_json::json!({"code":true,"data":{"unlimited_quota":false,"total_available":"0","total_used":"500000","total_granted":"500000"}})).unwrap();
+        let mut account = ProviderAccountInfo::default();
+        apply_configured_usage_to_account(&mut account, &value).unwrap();
+        assert_eq!(account.usage_available, Some(0.0));
+        assert_eq!(account.usage_used, Some(1.0));
+        assert_eq!(account.usage_total, Some(1.0));
+        assert!(account.quota_label.unwrap().starts_with("Key 剩余"));
+        assert_eq!(account.subscription_status.as_deref(), Some("Key 额度耗尽"));
+        assert!(extract_api88_usage(&serde_json::json!({"code":true,"data":{"unlimited_quota":true,"total_available":9999999}})).unwrap_err().to_string().contains("允许查询用户额度"));
+        let wallet_only = extract_api88_usage(&serde_json::json!({"code":true,"data":{"unlimited_quota":true,"user_quota":{"total_available":"0"},"total_available":9999999}})).unwrap();
+        assert_eq!(wallet_only["remaining"], 0.0);
+        assert_eq!(wallet_only["isValid"], true);
+        assert!(wallet_only["api88Key"].is_null());
+        for invalid in ["NaN", "inf", "1e999", "", "bad"] {
+            assert!(extract_api88_usage(
+                &serde_json::json!({"code":true,"data":{"user_quota":{"total_available":invalid}}})
+            )
+            .is_err());
+            assert!(api88_amount(&serde_json::json!({"n":invalid}), "n").is_none());
+        }
+        assert!(extract_api88_usage(
+            &serde_json::json!({"code":false,"data":{"user_quota":{"total_available":500000}}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn api88_credentials_only_target_an_official_https_origin() {
+        for base in [
+            "https://88api.ai/v1",
+            "https://88api.net/openai/v1",
+            "https://api.88api.ai/v1",
+            "https://codex.88api.net",
+        ] {
+            let endpoint = api88_usage_url(base).unwrap();
+            assert_eq!(endpoint.origin(), Url::parse(base).unwrap().origin());
+            assert_eq!(endpoint.path(), "/api/usage/token/");
+            assert!(endpoint.query().is_none());
+        }
+        for base in [
+            "http://88api.ai/v1",
+            "https://evil88api.ai",
+            "https://88api.ai.evil.test",
+            "https://88api.net@evil.test",
+            "https://user:secret@88api.ai",
+            "https://88api.ai?key=secret",
+            "https://88api.ai/#fragment",
+            "http://127.0.0.1",
+            "file:///88api.ai",
+        ] {
+            assert!(api88_usage_url(base).is_err(), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api88_rejects_an_untrusted_target_before_network_or_script_execution() {
+        let query = codex_companion_core::ProviderUsageQuery {
+            template: ProviderUsageQueryTemplate::Api88,
+            base_url: "https://untrusted.example".into(),
+            script: "while(true){}".into(),
+            timeout_seconds: 10,
+        };
+        let credentials = UsageQueryCredentials {
+            api_key: Some("fixture-secret".into()),
+            ..Default::default()
+        };
+        let error = fetch_configured_usage(&reqwest::Client::new(), &query, &credentials)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("88API 查询只允许"));
+        assert!(!error.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn usage_placeholders_are_single_pass_and_relay_ports_are_rejected() {
+        let query = codex_companion_core::ProviderUsageQuery {
+            template: ProviderUsageQueryTemplate::Custom,
+            base_url: "https://usage.example/v1".into(),
+            script: String::new(),
+            timeout_seconds: 10,
+        };
+        let request = UsageScriptRequest {
+            url: "{{baseUrl}}/balance".into(),
+            method: "GET".into(),
+            headers: std::collections::BTreeMap::from([(
+                "authorization".into(),
+                "Bearer {{apiKey}}".into(),
+            )]),
+            body: Some("{{apiKey}} {{accessToken}}".into()),
+        };
+        let credentials = UsageQueryCredentials {
+            api_key: Some("literal-{{accessToken}}".into()),
+            access_token: Some("second-secret".into()),
+            ..Default::default()
+        };
+        let result = replace_usage_request_variables(request, &query, &credentials);
+        assert_eq!(
+            result.headers["authorization"],
+            "Bearer literal-{{accessToken}}"
+        );
+        assert_eq!(
+            result.body.as_deref(),
+            Some("literal-{{accessToken}} second-secret")
+        );
+        let relay = codex_companion_core::RelayConfig {
+            host: "0.0.0.0".into(),
+            port: 19999,
+            ..Default::default()
+        };
+        for url in [
+            "http://localhost:19999/v1",
+            "http://127.0.0.2:19999/v1",
+            "http://[::1]:19999/v1",
+            "http://0.0.0.0:19999/v1",
+        ] {
+            assert!(usage_request_targets_relay(url, &relay));
+        }
+        assert!(!usage_request_targets_relay(
+            "https://usage.example:19999/v1",
+            &relay
+        ));
+        assert!(!usage_request_targets_relay(
+            "http://localhost:20000/v1",
+            &relay
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn usage_script_keeps_one_context_across_async_network_wait() {
+        use axum::{routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/balance",
+                    get(|| async { Json(serde_json::json!({"remaining":7})) }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let query = codex_companion_core::ProviderUsageQuery {
+            template:ProviderUsageQueryTemplate::Custom,base_url:format!("http://{address}"),timeout_seconds:10,
+            script:r#"(() => { let calls = 0; return { get request() { calls++; return { url: '{{baseUrl}}/balance', method: 'GET' }; }, extractor(response) { return { remaining: response.remaining, calls }; } }; })()"#.into(),
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch_configured_usage(&client, &query, &UsageQueryCredentials::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, serde_json::json!({"remaining":7,"calls":1}));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn quota_rate_limit_is_one_request_and_preserves_server_backoff() {

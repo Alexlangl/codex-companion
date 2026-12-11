@@ -4,10 +4,7 @@ use codex_companion_core::{
     ProviderKind, ProviderRefreshProgress,
 };
 use codex_companion_health::{mark_failure, mark_success};
-use codex_companion_provider::{
-    ensure_codex_auth_snapshot_detailed, provider_uses_codex_oauth,
-    refresh_provider_status_background,
-};
+use codex_companion_provider::{provider_uses_codex_oauth, refresh_provider_status_background};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -218,6 +215,14 @@ async fn refresh_due_providers(store: &ConfigStore) {
         .providers
         .values()
         .filter(|provider| provider.enabled)
+        .filter(|provider| {
+            !config
+                .relay
+                .account_protection
+                .providers
+                .get(&provider.id)
+                .is_some_and(|policy| policy.manual_quota_refresh)
+        })
         // An upstream 401/403 is a credential failure, not a transient health
         // check result. A local auth.json snapshot must not clear it; recovery
         // requires an explicit credential refresh or a successful relay call.
@@ -287,7 +292,34 @@ async fn keep_official_oauth_alive(store: &ConfigStore, config: &CompanionConfig
         if !oauth_keepalive_is_due(store, &provider.id, now) {
             continue;
         }
-        match ensure_codex_auth_snapshot_detailed(&provider).await {
+        let client = match codex_companion_core::runtime_preferences::provider_http_client_builder(
+            store,
+            &provider.id,
+        )
+        .and_then(|builder| {
+            builder
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|e| codex_companion_core::CompanionError::InvalidConfig(e.to_string()))
+        }) {
+            Ok(client) => client,
+            Err(_) => {
+                record_oauth_keepalive_failure(store, &provider.id, now);
+                continue;
+            }
+        };
+        let proxy_before =
+            codex_companion_core::runtime_preferences::account_proxy(store, &provider.id).ok();
+        let result = codex_companion_provider::ensure_codex_auth_snapshot_detailed_with_client(
+            &provider, &client,
+        )
+        .await;
+        if codex_companion_core::runtime_preferences::account_proxy(store, &provider.id).ok()
+            != proxy_before
+        {
+            continue;
+        }
+        match result {
             Ok(_) => {
                 let Some(current) = current_provider_if_unchanged(store, &provider) else {
                     continue;

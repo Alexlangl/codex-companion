@@ -1,8 +1,8 @@
 use crate::pricing::{default_pricing_override_path, CostBreakdown, PricingCatalog, PRICING_AS_OF};
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use codex_companion_core::{
-    CompanionError, Result, TokenUsageBucket, TokenUsageEvent, TokenUsagePricingSource,
-    TokenUsageSummary, TokenUsageSyncStatus,
+    CompanionError, Result, TokenUsageBucket, TokenUsageDailyHour, TokenUsageDailyProvider,
+    TokenUsageEvent, TokenUsagePricingSource, TokenUsageSummary, TokenUsageSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,14 +77,6 @@ impl TokenUsageFilters {
             provider_id: normalize_filter_value(provider_id),
             model: normalize_filter_value(model),
         }
-    }
-
-    fn includes(&self, event: &TokenUsageEvent) -> bool {
-        self.matches_provider(event)
-            && self
-                .model
-                .as_deref()
-                .is_none_or(|model| event.model == model)
     }
 
     fn matches_provider(&self, event: &TokenUsageEvent) -> bool {
@@ -582,6 +574,8 @@ fn summarize_token_events(
     let mut by_day = BTreeMap::<String, TokenUsageBucketAccumulator>::new();
     let mut by_model = BTreeMap::<String, TokenUsageBucketAccumulator>::new();
     let mut by_provider = BTreeMap::<String, TokenUsageBucketAccumulator>::new();
+    let mut by_day_provider = BTreeMap::<(String, String), TokenUsageBucketAccumulator>::new();
+    let mut by_day_hour = BTreeMap::<(String, u32), TokenUsageBucketAccumulator>::new();
     let mut seen_events = BTreeSet::<String>::new();
     let mut available_providers = BTreeSet::new();
     let mut available_models = BTreeSet::new();
@@ -595,11 +589,25 @@ fn summarize_token_events(
         }
         let provider_id = event.provider_id.as_deref().unwrap_or("unknown");
         available_providers.insert(provider_id.to_string());
+        let model_group = pricing.statistics_model_key(&event.model);
         if filters.matches_provider(&event) {
-            available_models.insert(event.model.clone());
+            available_models.insert(model_group.clone());
         }
-        if !filters.includes(&event) {
+        if !filters.matches_provider(&event)
+            || filters
+                .model
+                .as_deref()
+                .is_some_and(|model| pricing.statistics_model_key(model) != model_group)
+        {
             continue;
+        }
+        // Native OpenAI session logs are direct usage. Relay-attributed records
+        // use the captured request multiplier; unknown historical routes remain estimates.
+        if event.provider_id.as_deref() == Some("openai")
+            && event.request_id.is_none()
+            && event.cost_multiplier.is_none()
+        {
+            event.cost_multiplier = Some("1".into());
         }
         if let Some(session_id) = event.session_id.as_ref() {
             sessions.insert(session_id.clone());
@@ -614,13 +622,14 @@ fn summarize_token_events(
         let inferred_pricing =
             event.pricing_source == Some(TokenUsagePricingSource::InferredParentModel);
         let event_cost = pricing
-            .estimate(
+            .estimate_with_multiplier(
                 pricing_model,
                 event.provider_id.as_deref(),
                 event.input_tokens,
                 event.cached_input_tokens,
                 event.cache_write_input_tokens,
                 event.output_tokens,
+                event.cost_multiplier.as_deref(),
             )
             .map(|(matched, cost)| {
                 event.pricing_model = Some(matched.model.clone());
@@ -649,8 +658,8 @@ fn summarize_token_events(
         );
         add_to_bucket(
             by_model
-                .entry(event.model.clone())
-                .or_insert_with(|| bucket(&event.model)),
+                .entry(model_group.clone())
+                .or_insert_with(|| bucket(&model_group)),
             &event,
             event_cost.as_ref(),
         );
@@ -661,6 +670,27 @@ fn summarize_token_events(
             &event,
             event_cost.as_ref(),
         );
+        add_to_bucket(
+            by_day_provider
+                .entry((day.clone(), provider_id.to_string()))
+                .or_insert_with(|| bucket(provider_id)),
+            &event,
+            event_cost.as_ref(),
+        );
+        if let Some(time) = event
+            .timestamp
+            .as_deref()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        {
+            let hour = time.with_timezone(&Local).hour();
+            add_to_bucket(
+                by_day_hour
+                    .entry((day.clone(), hour))
+                    .or_insert_with(|| bucket(&format!("{hour:02}:00"))),
+                &event,
+                event_cost.as_ref(),
+            );
+        }
         summary.recent_events.push(event);
     }
 
@@ -672,6 +702,22 @@ fn summarize_token_events(
     summary.by_day = buckets_desc(by_day, false);
     summary.by_model = buckets_desc(by_model, true);
     summary.by_provider = buckets_desc(by_provider, true);
+    summary.by_day_provider = by_day_provider
+        .into_iter()
+        .map(|((day, provider_id), usage)| TokenUsageDailyProvider {
+            day,
+            provider_id,
+            usage: usage.finish(),
+        })
+        .collect();
+    summary.by_day_hour = by_day_hour
+        .into_iter()
+        .map(|((day, hour), usage)| TokenUsageDailyHour {
+            day,
+            hour,
+            usage: usage.finish(),
+        })
+        .collect();
     summary.recent_events.sort_by(|left, right| {
         left.timestamp
             .as_deref()
@@ -1479,6 +1525,7 @@ fn parse_token_event(state: &mut FileParseState, value: &Value) -> Option<TokenU
         cost: None,
         pricing_model: None,
         pricing_source: None,
+        ..TokenUsageEvent::default()
     })
 }
 
@@ -1634,11 +1681,19 @@ fn collect_jsonl_recursive(dir: &Path, files: &mut Vec<PathBuf>, depth: u32, max
 struct TokenUsageBucketAccumulator {
     bucket: TokenUsageBucket,
     cost: CostBreakdown,
+    first_response_ms: Vec<u64>,
 }
 
 impl TokenUsageBucketAccumulator {
     fn finish(mut self) -> TokenUsageBucket {
         self.bucket.cost = self.cost.to_api();
+        self.first_response_ms.sort_unstable();
+        let len = self.first_response_ms.len();
+        if len > 0 {
+            let high = self.first_response_ms[len / 2];
+            let low = self.first_response_ms[(len - 1) / 2];
+            self.bucket.first_response_median_ms = Some(low + (high - low) / 2);
+        }
         self.bucket
     }
 }
@@ -1648,6 +1703,9 @@ fn add_to_bucket(
     event: &TokenUsageEvent,
     cost: Option<&CostBreakdown>,
 ) {
+    if let Some(ms) = event.first_response_ms {
+        accumulator.first_response_ms.push(ms);
+    }
     accumulator.bucket.events += 1;
     accumulator.bucket.input_tokens += event.input_tokens;
     accumulator.bucket.cached_input_tokens += event.cached_input_tokens;
@@ -1959,6 +2017,81 @@ mod tests {
 
         assert_eq!(summary.events, 2);
         assert_eq!(summary.total_tokens, 200);
+    }
+
+    #[test]
+    fn daily_provider_comparison_uses_all_events_not_recent_preview() {
+        let events = (0..30)
+            .map(|index| {
+                let mut event = usage_event(
+                    "session",
+                    if index % 2 == 0 { "p1" } else { "p2" },
+                    2026,
+                    12,
+                    11,
+                    100,
+                );
+                event.event_id = Some(format!("event-{index}"));
+                event
+            })
+            .collect();
+        let summary = summarize_token_events(
+            TokenUsageSummaryInput {
+                codex_dir: PathBuf::from("/tmp/test"),
+                files_scanned: 1,
+                deferred_files: 0,
+                suspected_duplicates: 0,
+                events,
+            },
+            &PricingCatalog::builtin(),
+            &TokenUsageDateRange::default(),
+            &TokenUsageFilters::default(),
+        );
+        assert_eq!(summary.recent_events.len(), 20);
+        assert_eq!(summary.by_day_provider.len(), 2);
+        assert_eq!(summary.by_day_hour.len(), 1);
+        assert_eq!(summary.by_day_hour[0].hour, 12);
+        assert_eq!(summary.by_day_hour[0].usage.total_tokens, 3000);
+        for row in &summary.by_day_provider {
+            assert_eq!(row.day, "2026-12-11");
+            assert_eq!(row.usage.total_tokens, 1500);
+            assert_eq!(row.usage.events, 15);
+            assert_eq!(row.usage.unpriced_events, 15);
+        }
+    }
+
+    #[test]
+    fn equally_priced_efforts_share_filters_and_timing_median_without_changing_raw_events() {
+        let mut first = usage_event("a", "openai", 2026, 12, 11, 100);
+        first.model = "gpt-6.1-terra-high".into();
+        first.first_response_ms = Some(1000);
+        let mut second = usage_event("b", "openai", 2026, 12, 11, 100);
+        second.model = "gpt-6.1-terra@effort-low".into();
+        second.first_response_ms = Some(3000);
+        let summary = summarize_token_events(
+            TokenUsageSummaryInput {
+                codex_dir: PathBuf::from("/tmp/test"),
+                files_scanned: 1,
+                deferred_files: 0,
+                suspected_duplicates: 0,
+                events: vec![first, second],
+            },
+            &PricingCatalog::builtin(),
+            &TokenUsageDateRange::default(),
+            &TokenUsageFilters::parse(None, Some("gpt-6.1-terra")),
+        );
+        assert_eq!(summary.events, 2);
+        assert_eq!(summary.by_model.len(), 1);
+        assert_eq!(summary.by_model[0].first_response_median_ms, Some(2000));
+        assert_eq!(summary.by_model[0].key, "gpt-6.1-terra");
+        assert!(summary
+            .recent_events
+            .iter()
+            .all(|event| event.cost_multiplier.as_deref() == Some("1")));
+        assert!(summary
+            .recent_events
+            .iter()
+            .all(|event| event.model != "gpt-6.1-terra"));
     }
 
     fn local_timestamp(year: i32, month: u32, day: u32) -> String {

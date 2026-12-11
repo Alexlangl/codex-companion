@@ -108,6 +108,17 @@ impl AccountConcurrency {
         wait_ms: u64,
         eligible: impl Fn(&ProviderConfig) -> bool,
     ) -> Result<(usize, Arc<AccountPermit>), &'static str> {
+        self.acquire_any_with_limit(providers, |_| limit, wait_ms, eligible)
+            .await
+    }
+
+    pub(crate) async fn acquire_any_with_limit(
+        self: &Arc<Self>,
+        providers: &[ProviderConfig],
+        limit: impl Fn(&ProviderConfig) -> u16,
+        wait_ms: u64,
+        eligible: impl Fn(&ProviderConfig) -> bool,
+    ) -> Result<(usize, Arc<AccountPermit>), &'static str> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(120_000));
         let mut queued = None;
         loop {
@@ -117,7 +128,7 @@ impl AccountConcurrency {
             let mut available = false;
             for (index, provider) in providers.iter().enumerate().filter(|(_, p)| eligible(p)) {
                 available = true;
-                if let Some(permit) = self.reserve(provider, limit)? {
+                if let Some(permit) = self.reserve(provider, limit(provider))? {
                     return Ok((index, permit));
                 }
             }

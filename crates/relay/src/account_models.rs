@@ -94,7 +94,7 @@ fn native_reserve_model(model: &str) -> bool {
 
 fn cold_native_model(model: &str) -> bool {
     let name = model.to_ascii_lowercase();
-    name.starts_with("gpt-")
+    codex_companion_core::is_gpt_text_model(&name)
         || name.starts_with("codex-")
         || name == "codex"
         || name.starts_with("reserve-")

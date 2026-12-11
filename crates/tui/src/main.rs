@@ -491,6 +491,8 @@ fn add_api_key(daemon: &CompanionDaemon, app: &mut TuiState) {
             api_key,
             env_var: None,
             model: None,
+            azure_api_key: false,
+            azure_deployment: None,
             refresh_interval_seconds: Some(60),
             usage_query: None,
         },

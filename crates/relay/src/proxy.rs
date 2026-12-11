@@ -573,9 +573,9 @@ async fn proxy_dispatch(
         };
         let (selected_index, permit) = match state
             .account_concurrency
-            .acquire_any(
+            .acquire_any_with_limit(
                 waiting,
-                protection.max_account_concurrency,
+                |p| codex_companion_core::account_concurrency_limit(protection, p),
                 protection.account_concurrency_wait_ms,
                 |p| provider_available(&state, p, requested_model.as_deref()),
             )
@@ -668,10 +668,11 @@ async fn proxy_dispatch(
         let mut request_guard = state.begin_provider_request(&provider.id);
         request_guard.account_permit = Some(permit);
         let upstream = upstream_url(&provider, &uri);
+        let provider_client = state.provider_client(&provider)?;
         let mut upstream_result = tokio::time::timeout(
             UPSTREAM_RESPONSE_HEADER_TIMEOUT,
             send_upstream(
-                &state.client,
+                &provider_client,
                 &state.api_service,
                 UpstreamRequest::new(&provider, &method, &uri, &headers, body.clone(), &upstream)
                     .with_session_mapping(config.relay.map_session_ids),
@@ -701,7 +702,7 @@ async fn proxy_dispatch(
                     upstream_result = tokio::time::timeout(
                         UPSTREAM_RESPONSE_HEADER_TIMEOUT,
                         send_upstream(
-                            &state.client,
+                            &provider_client,
                             &state.api_service,
                             UpstreamRequest::new(
                                 &provider, &method, &uri, &headers, recovered, &upstream,
@@ -729,6 +730,9 @@ async fn proxy_dispatch(
             let _ = state
                 .api_service
                 .record_upstream_metadata(request_id, attempt, upstream_model);
+        }
+        if let Ok(response) = &upstream_result {
+            response.observe_quota(&state.store, &provider);
         }
         match upstream_result {
             Ok(mut response) if response.status().is_success() => {
@@ -769,8 +773,9 @@ async fn proxy_dispatch(
                                 }
                                 let fetch = async {
                                     let url = upstream_url(other, &uri);
+                                    let other_client = state.provider_client(other).ok()?;
                                     let mut catalog = send_upstream(
-                                        &state.client,
+                                        &other_client,
                                         &state.api_service,
                                         UpstreamRequest::new(
                                             other,
@@ -994,7 +999,7 @@ async fn proxy_dispatch(
                         state.store.clone(),
                         request_id,
                         session_id.as_deref(),
-                        &provider.id,
+                        &provider,
                     );
                     return Ok(attach_request_guard(downstream, request_guard));
                 }

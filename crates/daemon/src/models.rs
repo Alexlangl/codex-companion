@@ -6,8 +6,7 @@ use codex_companion_core::{
     ModelMatrixSource, ModelSourceKind, ModelSourceStatus, ProviderConfig, ProviderKind, Result,
 };
 use codex_companion_provider::{
-    ensure_codex_auth_snapshot, provider_uses_agent_identity, provider_uses_codex_oauth,
-    resolve_auth_token,
+    provider_uses_agent_identity, provider_uses_codex_oauth, resolve_auth_token,
 };
 use reqwest::{header, Client, Response, StatusCode, Url};
 use serde_json::Value;
@@ -58,7 +57,22 @@ fn model_discovery_client_version() -> String {
         .unwrap_or_else(|| FALLBACK_CODEX_CLI_VERSION.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn discover_relay_model_slugs(
+    providers: &[ProviderConfig],
+    policy: &AccountProtection,
+) -> Vec<String> {
+    discover_relay_model_slugs_inner(None, providers, policy)
+}
+pub(crate) fn discover_relay_model_slugs_with_store(
+    store: &codex_companion_core::ConfigStore,
+    providers: &[ProviderConfig],
+    policy: &AccountProtection,
+) -> Vec<String> {
+    discover_relay_model_slugs_inner(Some(store.clone()), providers, policy)
+}
+fn discover_relay_model_slugs_inner(
+    store: Option<codex_companion_core::ConfigStore>,
     providers: &[ProviderConfig],
     policy: &AccountProtection,
 ) -> Vec<String> {
@@ -82,17 +96,29 @@ pub(crate) fn discover_relay_model_slugs(
             return Vec::new();
         };
         runtime.block_on(async move {
-            let Ok(client) = http_client_builder()
-                .timeout(PICKER_DISCOVERY_TIMEOUT)
-                .connect_timeout(PICKER_DISCOVERY_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-            else {
-                return Vec::new();
-            };
             let mut tasks = JoinSet::new();
             for provider in providers {
-                let client = client.clone();
+                let builder = match store.as_ref() {
+                    Some(store) => {
+                        codex_companion_core::runtime_preferences::provider_http_client_builder(
+                            store,
+                            &provider.id,
+                        )
+                    }
+                    None => Ok(http_client_builder()),
+                };
+                let Ok(client) = builder.and_then(|builder| {
+                    builder
+                        .timeout(PICKER_DISCOVERY_TIMEOUT)
+                        .connect_timeout(PICKER_DISCOVERY_TIMEOUT)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|e| {
+                            codex_companion_core::CompanionError::InvalidConfig(e.to_string())
+                        })
+                }) else {
+                    continue;
+                };
                 tasks.spawn(async move {
                     let models = fetch_provider_model_response(&client, &provider, true)
                         .await
@@ -109,7 +135,7 @@ pub(crate) fn discover_relay_model_slugs(
             let mut slugs = BTreeSet::new();
             while let Some(Ok((provider, models))) = tasks.join_next().await {
                 for model in models {
-                    if model.id.starts_with("gpt-")
+                    if codex_companion_core::is_gpt_text_model(&model.id)
                         && model.visibility.as_deref() != Some("hide")
                         && account_policy_block_reason(
                             &policy,
@@ -173,21 +199,22 @@ impl CompanionDaemon {
             .map(|group| group.provider_order.iter().cloned().collect::<HashSet<_>>())
             .unwrap_or_default();
         let providers = ordered_providers(&config.providers, &active_provider_ids);
-        let client = http_client_builder()
+        let mut discoveries = vec![discover_local_cache(&default_codex_dir()?)];
+        let mut tasks = JoinSet::new();
+        for (index, provider) in providers.into_iter().enumerate() {
+            let client = codex_companion_core::runtime_preferences::provider_http_client_builder(
+                &self.store,
+                &provider.id,
+            )?
             .timeout(MODEL_REQUEST_TIMEOUT)
             .connect_timeout(MODEL_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|source| {
+            .map_err(|error| {
                 codex_companion_core::CompanionError::InvalidConfig(format!(
-                    "创建模型查询客户端失败: {source}"
+                    "模型查询客户端无法创建: {error}"
                 ))
             })?;
-
-        let mut discoveries = vec![discover_local_cache(&default_codex_dir()?)];
-        let mut tasks = JoinSet::new();
-        for (index, provider) in providers.into_iter().enumerate() {
-            let client = client.clone();
             let active_group = active_provider_ids.contains(&provider.id);
             tasks.spawn(async move {
                 (
@@ -375,7 +402,10 @@ async fn fetch_provider_model_response(
     codex_catalog: bool,
 ) -> std::result::Result<Value, String> {
     if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider) {
-        let token = codex_companion_provider::chatgpt_plan::ensure_plan_access(provider).await?;
+        let token = codex_companion_provider::chatgpt_plan::ensure_plan_access_with_client(
+            provider, client,
+        )
+        .await?;
         let response = send_model_request(
             client
                 .get("https://api.openai.com/v1/models")
@@ -396,9 +426,11 @@ async fn fetch_provider_model_response(
             return Err("该官方账号不是 OAuth 认证，未查询模型目录".to_string());
         }
         let auth = if provider_uses_codex_oauth(provider) {
-            ensure_codex_auth_snapshot(provider)
-                .await
-                .map_err(|error| format!("OAuth 认证不可用: {error}"))?
+            codex_companion_provider::ensure_codex_auth_snapshot_detailed_with_client(
+                provider, client,
+            )
+            .await
+            .map_err(|error| format!("OAuth 认证不可用: {error}"))?
         } else {
             let access_token = resolve_auth_token(provider)
                 .ok_or_else(|| "官方 PAT 缺少 access_token".to_string())?;
@@ -453,10 +485,11 @@ async fn fetch_provider_model_response(
     let token = resolve_auth_token(provider);
     let mut last_error = None;
     for (index, url) in urls.iter().enumerate() {
-        let request = match token.as_deref() {
-            Some(token) => client.get(url).bearer_auth(token),
-            None => client.get(url),
-        };
+        let request = codex_companion_core::authorize_provider_request(
+            provider,
+            client.get(url),
+            token.as_deref(),
+        );
         let response = send_model_request(request, url).await?;
         let retry_candidate = matches!(
             response.status(),
@@ -951,6 +984,53 @@ mod tests {
     }
 
     #[test]
+    fn picker_discovery_uses_the_accounts_saved_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"data":[{"id":"gpt-proxy-fixture"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let store = codex_companion_core::ConfigStore::new(root.path().join("config.json"));
+        let mut preferences =
+            codex_companion_core::runtime_preferences::RuntimePreferences::default();
+        preferences.global_proxy = codex_companion_core::runtime_preferences::AccountProxy::Url {
+            url: format!("http://{address}"),
+            bypass: vec![],
+        };
+        codex_companion_core::runtime_preferences::save(&store, &preferences).unwrap();
+        let provider = ProviderConfig {
+            id: "p".into(),
+            name: "P".into(),
+            kind: ProviderKind::RelayProvider,
+            base_url: "http://not-resolvable.invalid/v1".into(),
+            websocket_url: None,
+            auth_ref: None,
+            direct_auth_ref: None,
+            model_map: Default::default(),
+            priority: 0,
+            enabled: true,
+            refresh_interval_seconds: 60,
+            account: None,
+        };
+        assert_eq!(
+            discover_relay_model_slugs_with_store(&store, &[provider], &Default::default()),
+            vec!["gpt-proxy-fixture"]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn mixed_picker_discovers_official_and_relay_models() {
         fn serve(body: Value) -> (String, std::thread::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1019,6 +1099,7 @@ mod tests {
         };
         assert_eq!(
             crate::launch::relay_model_slugs_with_discovery(
+                &codex_companion_core::ConfigStore::new(temp.path().join("config.json")),
                 &[official, relay],
                 &AccountProtection::default()
             ),

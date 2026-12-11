@@ -70,7 +70,11 @@ impl CompanionDaemon {
             return Ok(false);
         }
         let selected = selected_providers(&config);
-        let models = relay_model_slugs_with_discovery(&selected, &config.relay.account_protection);
+        let models = relay_model_slugs_with_discovery(
+            &self.store,
+            &selected,
+            &config.relay.account_protection,
+        );
         let auth_repair_needed = config.app.preserve_official_codex_auth
             && (relay_auth_has_legacy_mirror_ownership(&codex_dir)?
                 || !relay_preserved_official_auth_is_ready(&codex_dir)?);
@@ -111,8 +115,11 @@ impl CompanionDaemon {
         let relay_reinstalled = if preserve && relay_active {
             let selected = selected_providers(&config);
             let source = relay_official_auth_provider(&config, &selected);
-            let models =
-                relay_model_slugs_with_discovery(&selected, &config.relay.account_protection);
+            let models = relay_model_slugs_with_discovery(
+                &self.store,
+                &selected,
+                &config.relay.account_protection,
+            );
             let snapshot = CodexInstallSnapshot::capture(&codex_dir)?;
             install_companion_provider_for_relay(
                 Some(codex_dir.clone()),

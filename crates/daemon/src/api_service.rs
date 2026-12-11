@@ -242,9 +242,24 @@ fn validate_relay_settings(input: &RelaySettingsUpdate) -> Result<()> {
                 "Codex 客户端版本格式无效".into(),
             ));
         }
-        if policy.max_account_concurrency > 256 || policy.account_concurrency_wait_ms > 120_000 {
+        if policy.max_account_concurrency > 256
+            || policy.account_concurrency_wait_ms > 120_000
+            || policy
+                .providers
+                .values()
+                .any(|p| p.max_concurrency.is_some_and(|n| n > 256))
+        {
             return Err(CompanionError::InvalidConfig(
                 "账号并发上限须为 0–256，等待时间须为 0–120000 毫秒".into(),
+            ));
+        }
+        if policy.providers.values().any(|p| {
+            p.service_tier
+                .as_deref()
+                .is_some_and(|v| !matches!(v, "default" | "priority" | "flex"))
+        }) {
+            return Err(CompanionError::InvalidConfig(
+                "账号默认速度必须为 default、priority 或 flex".into(),
             ));
         }
         for reserve in policy
@@ -264,7 +279,12 @@ fn validate_relay_settings(input: &RelaySettingsUpdate) -> Result<()> {
     let host = input.host.trim();
     if host.is_empty()
         || host.contains('/')
-        || host.contains(':')
+        || (host.contains(':')
+            && host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::Ipv6Addr>()
+                .is_err())
         || host.chars().any(char::is_whitespace)
     {
         return Err(CompanionError::InvalidConfig(
@@ -352,6 +372,26 @@ mod tests {
             account_protection: None,
         };
         assert!(validate_relay_settings(&valid).is_ok());
+        for host in ["::1", "[::1]", "2001:db8::1"] {
+            assert!(validate_relay_settings(&RelaySettingsUpdate {
+                host: host.into(),
+                ..valid.clone()
+            })
+            .is_ok());
+        }
+        let mut protection = codex_companion_core::AccountProtection::default();
+        protection.providers.insert(
+            "p".into(),
+            codex_companion_core::AccountPolicy {
+                service_tier: Some("invalid".into()),
+                ..Default::default()
+            },
+        );
+        assert!(validate_relay_settings(&RelaySettingsUpdate {
+            account_protection: Some(protection),
+            ..valid.clone()
+        })
+        .is_err());
         assert!(validate_relay_settings(&RelaySettingsUpdate {
             retry_budget: 21,
             ..valid.clone()

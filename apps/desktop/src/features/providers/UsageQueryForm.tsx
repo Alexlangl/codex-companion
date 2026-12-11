@@ -9,6 +9,7 @@ import type { ApiKeyForm } from "./provider-types";
 
 const USAGE_QUERY_TEMPLATES = [
   { value: "general", label: "通用" },
+  { value: "api88", label: "88API" },
   { value: "new_api", label: "NewAPI" },
   { value: "open_router", label: "OpenRouter" },
   { value: "custom", label: "自定义" },
@@ -18,6 +19,7 @@ const USAGE_QUERY_TEMPLATES = [
 }>;
 
 const USAGE_QUERY_PRESETS: Record<ProviderUsageQueryTemplate, string> = {
+  api88: "",
   general: `({
   request: {
     url: "{{baseUrl}}/user/balance",
@@ -162,7 +164,7 @@ export function UsageQueryForm({
   }
 
   async function handleTest(): Promise<void> {
-    if (!form.usageQueryScript.trim()) {
+    if (form.usageQueryTemplate !== "api88" && !form.usageQueryScript.trim()) {
       setTestState({ status: "error", message: "查询脚本不能为空。" });
       return;
     }
@@ -250,6 +252,10 @@ export function UsageQueryForm({
           </Tabs.Content>
         </Tabs.Root>
 
+        {form.usageQueryTemplate === "api88" ? (
+          <p className="field-hint">使用同一 88API 站点的内置余额接口，以人民币显示账户钱包与 Key 限额。请在 88API 控制台为 Key 开启“允许查询用户额度”。无需编写脚本。</p>
+        ) : (
+          <>
         <div className="usage-query-code-header">
           <div>
             <strong>请求与提取脚本</strong>
@@ -267,6 +273,9 @@ export function UsageQueryForm({
             value={form.usageQueryScript}
           />
         </Field>
+
+          </>
+        )}
 
         <div className="usage-query-actions">
           <Field label="请求超时（秒）">
@@ -370,6 +379,7 @@ function usageQueryCredentials({
 }
 
 function usageQueryResultSummary(account: ProviderAccountInfo): string {
+  if (account.subscriptionType === "88API" && account.quotaLabel) return `88API · ${account.quotaLabel}`;
   const unit = account.quotaLabel?.replace(/\s*余额$/, "") || "额度";
   const summary = [account.subscriptionType?.trim()].filter(Boolean) as string[];
   if (typeof account.usageAvailable === "number") {

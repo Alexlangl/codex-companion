@@ -1,10 +1,20 @@
 mod history_index_repair;
+mod launch_repair;
+mod remote_profile;
+pub use launch_repair::LaunchRepairProgress;
+pub use remote_profile::remote_auth_payload;
+mod codex_settings;
 mod model_catalog;
+pub use codex_settings::{
+    apply_codex_settings, codex_settings_snapshot, read_codex_settings, save_codex_settings,
+    CodexSettingsApplyReport, CodexSettingsSnapshot,
+};
 mod pricing;
 mod repair_history;
 mod session_reader;
 mod sqlite_repair;
 pub use history_index_repair::{repair_history_index, HistoryIndexRepairReport};
+pub mod session_content;
 mod session_index;
 mod token_usage;
 
@@ -47,6 +57,7 @@ const REPAIR_ROLLBACK_FAILED_MARKER: &str = "rollback-failed.txt";
 
 pub use pricing::{read_pricing_settings, save_pricing_settings};
 pub use session_index::list_sessions_cached;
+pub use session_index::list_sessions_filtered;
 pub use token_usage::{
     collect_token_usage, collect_token_usage_cached, collect_token_usage_cached_in_range,
     collect_token_usage_cached_with_filters, rebuild_token_usage_cached_with_filters,
@@ -388,6 +399,16 @@ pub fn install_direct_provider_with_options(
     provider: &ProviderConfig,
     options: DirectInstallOptions,
 ) -> Result<CodexInstallStatus> {
+    if provider
+        .account
+        .as_ref()
+        .and_then(|account| account.auth_mode.as_deref())
+        == Some("azure_api_key")
+    {
+        return Err(CompanionError::InvalidConfig(
+            "Azure 部署映射需要 Companion 本地代理；请选择本地代理启动，不支持直连".into(),
+        ));
+    }
     let codex_dir = codex_dir.unwrap_or(default_codex_dir()?);
     let direct_auth = resolve_direct_auth(provider)?;
     fs::create_dir_all(&codex_dir).map_err(|source| CompanionError::io(&codex_dir, source))?;
@@ -1578,6 +1599,7 @@ impl ConfigRollback {
 
 #[derive(Debug, Clone)]
 pub struct CodexInstallSnapshot {
+    model_preferences: codex_settings::PreferencesFilesRollback,
     config_path: PathBuf,
     auth_path: PathBuf,
     state_path: PathBuf,
@@ -1595,6 +1617,7 @@ impl CodexInstallSnapshot {
         let state_path = companion_state_path(codex_dir);
         let model_catalog_path = managed_model_catalog_path(codex_dir);
         Ok(Self {
+            model_preferences: codex_settings::PreferencesFilesRollback::capture(codex_dir)?,
             config: ConfigRollback::capture(&config_path)?,
             auth: ConfigRollback::capture(&auth_path)?,
             state: ConfigRollback::capture(&state_path)?,
@@ -1608,6 +1631,9 @@ impl CodexInstallSnapshot {
 
     pub fn restore(self) -> Result<()> {
         let mut errors = Vec::new();
+        if let Err(error) = self.model_preferences.restore() {
+            errors.push(format!("model preferences: {error}"));
+        }
         for (label, result) in [
             ("config.toml", self.config.restore(&self.config_path)),
             ("auth.json", self.auth.restore(&self.auth_path)),
@@ -2994,6 +3020,24 @@ pub fn doctor(codex_dir: PathBuf, relay: &RelayConfig) -> Result<CodexInstallSta
 }
 
 pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
+    repair_state_inner(options, true)
+}
+
+/// Automatic startup repairs use the authoritative SQLite index, never scan
+/// or rewrite archived JSONL. Explicit repair_state retains the full repair.
+pub fn repair_state_for_launch(options: RepairOptions) -> Result<RepairOutcome> {
+    let outcome = repair_state_inner(options, false)?;
+    if !outcome.plan.dry_run {
+        launch_repair::record_progress(&outcome)?;
+    }
+    Ok(outcome)
+}
+
+pub fn launch_repair_progress(codex_dir: &Path) -> Result<Option<LaunchRepairProgress>> {
+    launch_repair::read_progress(codex_dir)
+}
+
+fn repair_state_inner(options: RepairOptions, scan_history: bool) -> Result<RepairOutcome> {
     if !options.history && !options.plugins {
         return Err(CompanionError::InvalidConfig(
             "修复需要指定 --history、--plugins 或同时指定两者".to_string(),
@@ -3010,7 +3054,7 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
         options.target_provider_id.as_deref(),
     )?;
 
-    let jsonl_files = if options.history {
+    let jsonl_files = if options.history && scan_history {
         collect_history_jsonl_files(&options.codex_dir)
     } else {
         Vec::new()
@@ -3041,12 +3085,16 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
         Default::default()
     };
     let state_rows = if options.history && db_path.exists() {
-        count_sqlite_rows_to_repair(
-            &db_path,
-            &source_provider_ids,
-            &target_provider_id,
-            &session_metadata,
-        )?
+        if scan_history {
+            count_sqlite_rows_to_repair(
+                &db_path,
+                &source_provider_ids,
+                &target_provider_id,
+                &session_metadata,
+            )?
+        } else {
+            launch_repair::pending_rows(&db_path, &target_provider_id)?
+        }
     } else {
         0
     };
@@ -3127,12 +3175,16 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
         }
 
         if let Some(connection) = sqlite_transaction.as_ref() {
-            migrated_state_rows = repair_sqlite_threads(
-                connection,
-                &source_provider_ids,
-                &target_provider_id,
-                &session_metadata,
-            )?;
+            migrated_state_rows = if scan_history {
+                repair_sqlite_threads(
+                    connection,
+                    &source_provider_ids,
+                    &target_provider_id,
+                    &session_metadata,
+                )?
+            } else {
+                launch_repair::migrate_pending(connection, &target_provider_id)?
+            };
         }
 
         for path in &plugin_files {
@@ -6802,6 +6854,27 @@ wire_api = "responses"
         let text = fs::read_to_string(&file).expect("read");
         assert!(text.contains(r#""provider": "codex-companion""#));
         assert!(text.contains(r#""modelProvider": "codex-companion""#));
+    }
+
+    #[test]
+    fn azure_direct_is_rejected_before_any_profile_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let codex = temp.path().join("codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(
+            codex.join("config.toml"),
+            "# user config\nmodel = 'gpt-6.2-sol'\n",
+        )
+        .unwrap();
+        let original = fs::read(codex.join("config.toml")).unwrap();
+        let provider: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id":"azure", "name":"Azure", "kind":"openai_compatible", "baseUrl":"https://fixture.openai.azure.com/openai/v1",
+            "authRef":"file:/does-not-exist", "modelMap":{"gpt-6.2-sol":"custom-deployment"}, "account":{"authMode":"azure_api_key"}, "enabled":true,"priority":1
+        })).unwrap();
+        let error = install_direct_provider(Some(codex.clone()), &provider).unwrap_err();
+        assert!(error.to_string().contains("Azure 部署映射"));
+        assert_eq!(fs::read(codex.join("config.toml")).unwrap(), original);
+        assert!(!codex.join("auth.json").exists());
     }
 
     #[test]

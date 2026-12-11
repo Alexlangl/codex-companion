@@ -26,6 +26,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn sampling_recovery_requires_a_named_unsupported_parameter() {
+        let original = json!({"temperature":0.3,"top_p":0.9,"input":[{"role":"user","content":"keep"}],"reasoning":{"effort":"high"}});
+        for field in ["temperature", "top_p"] {
+            let error = json!({"error":{"param":field,"code":"unsupported_parameter","message":"Unsupported parameter"}}).to_string();
+            let fixed = recover_history(original.to_string().as_bytes(), &error).unwrap();
+            let mut expected = original.clone();
+            expected.as_object_mut().unwrap().remove(field);
+            assert_eq!(serde_json::from_slice::<Value>(&fixed).unwrap(), expected);
+            assert!(recover_history(&fixed, &error).is_none());
+        }
+        for error in [
+            json!({"error":{"param":"temperature","code":"invalid_value","message":"Value must be in range"}}),
+            json!({"error":{"param":"input","code":"unsupported_parameter"}}),
+            json!({"error":{"message":"temperature is not supported"}}),
+        ] {
+            assert!(recover_history(original.to_string().as_bytes(), &error.to_string()).is_none());
+        }
+    }
+
+    #[test]
     fn only_private_include_is_removed_from_http_and_ws_payloads() {
         let original = json!({"include":["output.encrypted_content","reasoning.encrypted_content"],
             "input":[{"type":"reasoning","encrypted_content":"opaque"}]});
@@ -257,11 +277,15 @@ impl<'de> Deserialize<'de> for DuplicateKeys {
 /// remaining plaintext contains the conversation/task. Never erase opaque
 /// compaction or an encrypted agent task to make a request appear successful.
 pub(crate) fn recover_history(body: &[u8], error: &str) -> Option<bytes::Bytes> {
+    if let Some(recovered) = recover_sampling_parameter(body, error) {
+        return Some(recovered);
+    }
     let message = error.to_ascii_lowercase();
     let foreign_ids =
         message.contains("requested item was created under a different azure openai resource");
     let rejected = foreign_ids
         || message.contains("invalid_encrypted_content")
+        || message.contains("invalid encrypted reasoning")
         || message.contains("encrypted function output content could not be decrypted or decoded")
         || message.contains("encrypted content could not be verified");
     if !rejected {
@@ -324,6 +348,31 @@ pub(crate) fn recover_history(body: &[u8], error: &str) -> Option<bytes::Bytes> 
         return None;
     }
     Some(bytes::Bytes::from(value.to_string()))
+}
+
+fn recover_sampling_parameter(body: &[u8], error: &str) -> Option<bytes::Bytes> {
+    let error: Value = serde_json::from_str(error).ok()?;
+    let error = error.get("error").unwrap_or(&error);
+    let field = error["param"].as_str()?;
+    if !matches!(field, "temperature" | "top_p") {
+        return None;
+    }
+    let message = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    if error["code"] != "unsupported_parameter"
+        && ![
+            "not supported",
+            "unsupported parameter",
+            "unknown parameter",
+            "unrecognized request argument",
+        ]
+        .iter()
+        .any(|s| message.contains(s))
+    {
+        return None;
+    }
+    let mut request: Value = serde_json::from_slice(body).ok()?;
+    request.as_object_mut()?.remove(field)?;
+    Some(bytes::Bytes::from(request.to_string()))
 }
 fn has_ciphertext(value: &Value) -> bool {
     match value {
