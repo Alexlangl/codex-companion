@@ -2,14 +2,17 @@ use crate::upstream::{next_sse_block_boundary, ResponseByteStream, MAX_SSE_FRAME
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-/// Recover only collaboration tools declared by this request. A chained
-/// gateway may flatten their namespace, but opaque tool payloads stay intact.
+/// Recover declared collaboration namespaces and tool fields seen earlier in
+/// this response. Opaque tool payloads stay intact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ToolIdentity {
     names: BTreeSet<String>,
     flat_names: BTreeSet<String>,
+    has_tools: bool,
+    call_fields: Arc<Mutex<CallFields>>,
     plan_search: Option<std::sync::Arc<std::sync::Mutex<crate::plan_tool_search::SearchRestore>>>,
 }
 
@@ -48,6 +51,10 @@ impl ToolIdentity {
             .into_iter()
             .flatten()
         {
+            self.has_tools |= matches!(
+                tool["type"].as_str(),
+                Some("function" | "custom" | "namespace" | "tool_search")
+            );
             match tool["type"].as_str() {
                 Some("namespace") if tool["name"] == "collaboration" => {
                     for child in tool["tools"].as_array().into_iter().flatten() {
@@ -79,7 +86,7 @@ impl ToolIdentity {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.plan_search.is_none()
+        !self.has_tools && self.names.is_empty() && self.plan_search.is_none()
     }
 
     pub(crate) fn restore_json(&self, body: Bytes) -> Bytes {
@@ -207,12 +214,17 @@ impl ToolIdentity {
     }
 
     pub(crate) fn restore(&self, value: &mut Value) -> bool {
+        let fields_changed = self.has_tools
+            && self
+                .call_fields
+                .lock()
+                .is_ok_and(|mut fields| fields.restore(value));
         let search_changed = self.plan_search.as_ref().is_some_and(|context| {
             context
                 .lock()
                 .is_ok_and(|mut context| context.restore(value))
         });
-        self.restore_identity(value) || search_changed
+        self.restore_identity(value) || search_changed || fields_changed
     }
 
     fn restore_identity(&self, value: &mut Value) -> bool {
@@ -253,9 +265,9 @@ impl ToolIdentity {
                 value["namespace"] = json!("collaboration");
                 true
             }
-            Some("response.output_item.added" | "response.output_item.done") => {
-                value.get_mut("item").is_some_and(|item| self.restore(item))
-            }
+            Some("response.output_item.added" | "response.output_item.done") => value
+                .get_mut("item")
+                .is_some_and(|item| self.restore_identity(item)),
             Some(
                 "response.completed"
                 | "response.incomplete"
@@ -263,7 +275,7 @@ impl ToolIdentity {
                 | "response.in_progress",
             ) => value
                 .get_mut("response")
-                .is_some_and(|response| self.restore(response)),
+                .is_some_and(|response| self.restore_identity(response)),
             _ if value["object"] == "response" => {
                 let mut changed = false;
                 for item in value
@@ -272,7 +284,7 @@ impl ToolIdentity {
                     .into_iter()
                     .flatten()
                 {
-                    changed |= self.restore(item);
+                    changed |= self.restore_identity(item);
                 }
                 changed
             }
@@ -281,9 +293,135 @@ impl ToolIdentity {
     }
 }
 
+// Several gateways omit function identities in done/terminal frames. Recover
+// only fields established by the same request's added item; never infer from
+// arguments or from a different request, and never overwrite a nonempty value.
+#[derive(Debug, Default)]
+struct CallFields {
+    items: BTreeMap<String, Value>,
+    indices: BTreeMap<u64, String>,
+}
+impl CallFields {
+    fn restore(&mut self, value: &mut Value) -> bool {
+        match value["type"].as_str() {
+            Some("response.output_item.added" | "response.output_item.done") => {
+                let added = value["type"] == "response.output_item.added";
+                let index = value["output_index"].as_u64();
+                self.item(&mut value["item"], index, added)
+            }
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                self.response(&mut value["response"])
+            }
+            _ if value["object"] == "response" => self.response(value),
+            _ => false,
+        }
+    }
+    fn response(&mut self, value: &mut Value) -> bool {
+        let mut changed = false;
+        for (index, item) in value
+            .get_mut("output")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            changed |= self.item(item, Some(index as u64), false);
+        }
+        changed
+    }
+    fn item(&mut self, item: &mut Value, index: Option<u64>, added: bool) -> bool {
+        if !matches!(
+            item["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            return false;
+        }
+        let id = item["id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        if added {
+            let Some(id) = id else {
+                return false;
+            };
+            if self.items.len() >= 4096 || self.items.contains_key(&id) {
+                return false;
+            }
+            let fields = json!({"type":item["type"],"name":item["name"],"call_id":item["call_id"],"namespace":item.get("namespace")});
+            self.items.insert(id.clone(), fields);
+            if let Some(index) = index {
+                self.indices.entry(index).or_insert(id);
+            }
+            return false;
+        }
+        let key = id
+            .as_ref()
+            .or_else(|| index.and_then(|index| self.indices.get(&index)));
+        let Some(cached) = key.and_then(|key| self.items.get(key)) else {
+            return false;
+        };
+        if item["type"] != cached["type"] {
+            return false;
+        }
+        // A disagreement means this is not the same call; do not splice identities.
+        for field in ["name", "call_id", "namespace"] {
+            if let Some(current) = item[field].as_str().filter(|v| !v.is_empty()) {
+                if cached[field]
+                    .as_str()
+                    .is_some_and(|expected| !expected.is_empty() && current != expected)
+                {
+                    return false;
+                }
+            }
+        }
+        let mut changed = false;
+        for field in ["name", "call_id", "namespace"] {
+            if item
+                .get(field)
+                .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+            {
+                if let Some(text) = cached[field].as_str().filter(|v| !v.is_empty()) {
+                    item[field] = json!(text);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fills_missing_terminal_tool_fields_without_crossing_call_identities() {
+        let identity = ToolIdentity::from_request(
+            json!({"tools":[{"type":"function","name":"read"}]})
+                .to_string()
+                .as_bytes(),
+        );
+        let mut added = json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_one","type":"function_call","name":"read","call_id":"call_one","arguments":""}});
+        assert!(!identity.restore(&mut added));
+        let mut done = json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_one","type":"function_call","name":"","call_id":"","arguments":"{\"file\":\"a\"}"}});
+        assert!(identity.restore(&mut done));
+        assert_eq!(done["item"]["name"], "read");
+        assert_eq!(done["item"]["call_id"], "call_one");
+        assert_eq!(done["item"]["arguments"], "{\"file\":\"a\"}");
+        let mut other = json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_other","type":"function_call","name":"","call_id":""}});
+        assert!(!identity.restore(&mut other));
+        let mut conflict = json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_one","type":"function_call","name":"different","call_id":""}});
+        assert!(!identity.restore(&mut conflict));
+        let mut terminal = json!({"type":"response.completed","response":{"object":"response","output":[{"id":"fc_one","type":"function_call","arguments":"{}"}]}});
+        assert!(identity.restore(&mut terminal));
+        assert_eq!(terminal["response"]["output"][0]["call_id"], "call_one");
+        let fresh = ToolIdentity::from_request(
+            json!({"tools":[{"type":"function","name":"read"}]})
+                .to_string()
+                .as_bytes(),
+        );
+        assert!(!fresh.restore(&mut other));
+    }
 
     #[tokio::test]
     async fn restores_fragmented_sse_and_terminal_response_without_touching_payloads() {

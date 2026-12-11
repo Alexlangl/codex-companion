@@ -291,3 +291,108 @@ mod tests {
             .is_none());
     }
 }
+
+/// A single connection-local checkpoint. It is never persisted, and a missing
+/// parent is never treated as empty history. The memory bound prevents long
+/// running connections from accumulating every completed turn.
+#[derive(Default)]
+pub(super) struct ContinuationHistory {
+    last: Option<(String, Vec<Value>)>,
+}
+impl ContinuationHistory {
+    pub(super) fn expand(&self, mut frame: Value) -> Option<Value> {
+        let body = if frame["response"].is_object() {
+            &mut frame["response"]
+        } else {
+            &mut frame
+        };
+        let Some(parent) = body.get("previous_response_id").filter(|v| !v.is_null()) else {
+            return Some(frame);
+        };
+        let (id, history) = self.last.as_ref()?;
+        if parent.as_str() != Some(id) {
+            return None;
+        }
+        let mut input = history.clone();
+        match body.get("input") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => input.extend(items.clone()),
+            Some(Value::String(text)) => input.push(json!({"role":"user","content":text})),
+            _ => return None,
+        }
+        body["input"] = json!(input);
+        body.as_object_mut()?.remove("previous_response_id");
+        (frame.to_string().len() <= 64 * 1024 * 1024).then_some(frame)
+    }
+
+    pub(super) fn record(&mut self, request: Value, event: &Value) {
+        let Some(expanded) = self.expand(request) else {
+            return;
+        };
+        let response = &event["response"];
+        if event["type"] != "response.completed" || response["status"] != "completed" {
+            return;
+        }
+        let Some(id) = response["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(output) = response["output"].as_array() else {
+            return;
+        };
+        let body = expanded.get("response").unwrap_or(&expanded);
+        let mut history = match body.get("input") {
+            Some(Value::Array(input)) => input.clone(),
+            Some(Value::String(text)) => vec![json!({"role":"user","content":text})],
+            None | Some(Value::Null) => vec![],
+            _ => return,
+        };
+        history.extend(output.clone());
+        self.last = (serde_json::to_vec(&history).is_ok_and(|v| v.len() <= 64 * 1024 * 1024))
+            .then(|| (id.to_owned(), history));
+    }
+}
+
+pub(super) fn has_opaque_history(value: &Value) -> bool {
+    fn opaque(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => {
+                fields.contains_key("encrypted_content")
+                    || fields.contains_key("encrypted_function_args")
+                    || matches!(value["type"].as_str(), Some("item_reference"))
+                    || fields.values().any(opaque)
+            }
+            Value::Array(values) => values.iter().any(opaque),
+            _ => false,
+        }
+    }
+    let body = value.get("response").unwrap_or(value);
+    body.get("previous_response_id")
+        .is_some_and(|v| !v.is_null())
+        || opaque(&body["input"])
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+    #[test]
+    fn reconstructs_complete_history_without_losing_interleaved_tool_receipts() {
+        let mut history = ContinuationHistory::default();
+        let initial = json!({"type":"response.create","model":"gpt-test","input":[{"role":"user","content":"task"}]});
+        let output =
+            json!([{"type":"function_call","call_id":"exec","name":"exec","arguments":"{}"}]);
+        history.record(initial, &json!({"type":"response.completed","response":{"id":"r1","status":"completed","output":output}}));
+        let continuation = json!({"type":"response.create","model":"gpt-test","previous_response_id":"r1","input":[{"type":"agent_message","content":"subtask"},{"type":"function_call_output","call_id":"exec","output":"late exec result"}]});
+        let expanded = history.expand(continuation).unwrap();
+        assert!(expanded.get("previous_response_id").is_none());
+        assert_eq!(expanded["input"].as_array().unwrap().len(), 4);
+        assert_eq!(expanded["input"][2]["content"], "subtask");
+        assert_eq!(expanded["input"][3]["output"], "late exec result");
+        assert!(!has_opaque_history(&expanded));
+        assert!(history
+            .expand(json!({"previous_response_id":"unknown","input":[]}))
+            .is_none());
+        assert!(has_opaque_history(
+            &json!({"input":[{"type":"reasoning","encrypted_content":"opaque"}]})
+        ));
+    }
+}

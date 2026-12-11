@@ -26,6 +26,10 @@ pub fn classification_for_kind(kind: HealthFailureKind) -> FailureClassification
 pub fn classify_failure(status: Option<u16>, body: &str) -> FailureClassification {
     let lower = body.to_ascii_lowercase();
 
+    if is_request_size_failure(status, body) {
+        return class(HealthFailureKind::RequestRejected, false, false);
+    }
+
     if [
         "deactivated_workspace",
         "account_deactivated",
@@ -103,6 +107,33 @@ pub fn classify_failure(status: Option<u16>, body: &str) -> FailureClassificatio
         return class(HealthFailureKind::NetworkFailed, true, true);
     }
     class(HealthFailureKind::Unknown, false, false)
+}
+
+/// Replaying an oversized request cannot repair its payload or context window.
+pub fn is_request_size_failure(status: Option<u16>, body: &str) -> bool {
+    if status == Some(413) || is_context_length_failure(body) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    [
+        "request_too_large",
+        "payload_too_large",
+        "request too large",
+        "payload too large",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub fn is_context_length_failure(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "exceeds the context window",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// A refusal is terminal for this request; do not replay it across accounts.
@@ -339,6 +370,29 @@ fn cooldown_seconds(failure_count: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_http_and_stream_errors_do_not_retry_or_cool_accounts() {
+        for (status, body) in [
+            (Some(413), "nginx request body limit"),
+            (Some(400), r#"{"error":{"code":"context_length_exceeded"}}"#),
+            (
+                None,
+                r#"{"type":"response.failed","response":{"error":{"code":"request_too_large"}}}"#,
+            ),
+            (
+                None,
+                "upstream semantic failure: maximum context length exceeded",
+            ),
+        ] {
+            let failure = classify_failure(status, body);
+            assert_eq!(failure.kind, HealthFailureKind::RequestRejected);
+            assert!(!failure.retryable);
+            assert!(!failure.cooldown);
+        }
+        assert!(classify_failure(Some(503), "service unavailable").retryable);
+        assert!(classify_failure(None, "upstream semantic failure: connection reset").retryable);
+    }
 
     #[test]
     fn only_official_accounts_cool_down_even_for_quota_exhaustion() {

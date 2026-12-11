@@ -3,6 +3,7 @@ mod model_catalog;
 mod pricing;
 mod repair_history;
 mod session_reader;
+mod sqlite_repair;
 pub use history_index_repair::{repair_history_index, HistoryIndexRepairReport};
 mod session_index;
 mod token_usage;
@@ -1017,8 +1018,51 @@ fn managed_auth_write_matches(backup: &ManagedConfigBackup, codex_dir: &Path) ->
     let Some(expected_hash) = backup.auth_write_hash.as_deref() else {
         return Ok(false);
     };
+    managed_auth_matches(
+        codex_dir,
+        expected_hash,
+        backup.auth_write_snapshot.as_deref(),
+    )
+}
+
+fn managed_auth_matches(
+    codex_dir: &Path,
+    expected_hash: &str,
+    auth_write_snapshot: Option<&str>,
+) -> Result<bool> {
     let auth_path = codex_dir.join("auth.json");
-    Ok(auth_path.is_file() && hash_file(&auth_path)? == expected_hash)
+    let Some(auth_path) = canonical_existing_path_within_codex_dir(codex_dir, &auth_path)
+        .filter(|path| path.is_file())
+    else {
+        return Ok(false);
+    };
+    if hash_file(&auth_path)? == expected_hash {
+        return Ok(true);
+    }
+    let Some(snapshot_path) = auth_write_snapshot
+        .map(|path| resolve_codex_relative(codex_dir, path))
+        .and_then(|path| canonical_existing_path_within_codex_dir(codex_dir, &path))
+        .filter(|path| path.is_file())
+    else {
+        return Ok(false);
+    };
+    if hash_file(&snapshot_path)? != expected_hash {
+        return Ok(false);
+    }
+    let (Ok(mut current), Ok(mut managed)) =
+        (read_json_value(&auth_path), read_json_value(&snapshot_path))
+    else {
+        return Ok(false);
+    };
+    // CLI 0.172 adds these bookkeeping fields without changing the login.
+    // Every other value, including all credentials and account IDs, must match.
+    for auth in [&mut current, &mut managed] {
+        if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
+            tokens.remove("login_owner_id");
+            tokens.remove("oauth_provenance");
+        }
+    }
+    Ok(current.is_object() && current == managed)
 }
 
 fn prepare_relay_config_only_auth(
@@ -1831,9 +1875,12 @@ pub fn sync_managed_official_oauth_auth(
     let Some(auth_path) = canonical_existing_path_within_codex_dir(&codex_dir, &auth_path) else {
         return Ok(false);
     };
-    if !auth_path.is_file()
-        || hash_file(&auth_path)? != expected_hash
-        || hash_file(&snapshot_path)? != expected_hash
+    if hash_file(&snapshot_path)? != expected_hash
+        || !managed_auth_matches(
+            &codex_dir,
+            expected_hash,
+            marker.auth_write_snapshot.as_deref(),
+        )?
     {
         return Ok(false);
     }
@@ -2234,8 +2281,7 @@ fn restore_managed_auth(
         return Ok(());
     }
 
-    let current_hash = hash_file(&auth_path)?;
-    if current_hash == expected_hash {
+    if managed_auth_matches(codex_dir, expected_hash, auth_write_snapshot)? {
         if previous_auth_exists {
             if let Some(backup_path) = auth_backup
                 .map(|path| resolve_codex_relative(codex_dir, path))
@@ -2974,7 +3020,11 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
     } else {
         Vec::new()
     };
-    let db_path = options.codex_dir.join(CODEX_STATE_DB_FILENAME);
+    let db_path = if options.history {
+        sqlite_repair::database_path(&options.codex_dir)?
+    } else {
+        options.codex_dir.join(CODEX_STATE_DB_FILENAME)
+    };
 
     let mut source_provider_ids = collect_jsonl_provider_ids(&jsonl_files)?;
     if options.history && db_path.exists() {
@@ -3056,6 +3106,12 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
         let mut migrated_history_lines = 0;
         let mut migrated_plugin_files = 0;
         let mut migrated_state_rows = 0;
+        let sqlite_transaction = if options.history && db_path.exists() && state_rows > 0 {
+            let root = ensure_repair_backup_root(backup_root, &options.codex_dir)?;
+            Some(sqlite_repair::begin(&db_path, root)?)
+        } else {
+            None
+        };
 
         if options.history && history_lines > 0 {
             let backup_root = ensure_repair_backup_root(backup_root, &options.codex_dir)?;
@@ -3070,11 +3126,9 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
             migrated_history_lines = history_migration.lines;
         }
 
-        if options.history && db_path.exists() && state_rows > 0 {
-            let backup_root = ensure_repair_backup_root(backup_root, &options.codex_dir)?;
-            backup_file(&db_path, backup_root, &options.codex_dir)?;
+        if let Some(connection) = sqlite_transaction.as_ref() {
             migrated_state_rows = repair_sqlite_threads(
-                &db_path,
+                connection,
                 &source_provider_ids,
                 &target_provider_id,
                 &session_metadata,
@@ -3093,6 +3147,9 @@ pub fn repair_state(options: RepairOptions) -> Result<RepairOutcome> {
             }
         }
 
+        if let Some(connection) = sqlite_transaction {
+            sqlite_repair::commit(connection)?;
+        }
         Ok((
             migrated_history_files,
             migrated_history_lines,
@@ -3493,13 +3550,12 @@ fn count_sqlite_rows_to_repair(
 }
 
 fn repair_sqlite_threads(
-    path: &Path,
+    conn: &Connection,
     source_ids: &BTreeSet<String>,
     target_provider_id: &str,
     metadata: &BTreeMap<String, SessionMetadata>,
 ) -> Result<usize> {
-    let conn = open_sqlite(path)?;
-    if !sqlite_threads_have_repair_columns(&conn)? {
+    if !sqlite_threads_have_repair_columns(conn)? {
         return Ok(0);
     }
     let mut total = 0;
@@ -3736,6 +3792,7 @@ fn restore_repair_backup(backup_root: &Path, codex_dir: &Path) -> Result<()> {
         .into_iter()
         .filter_entry(|entry| {
             entry.path() != backup_root.join(repair_history::PATCH_DIR)
+                && entry.path() != backup_root.join(sqlite_repair::SNAPSHOT_DIR)
                 && entry.path() != backup_root.join(REPAIR_ROLLBACK_FAILED_MARKER)
         })
         .filter_map(std::result::Result::ok)
@@ -5289,6 +5346,107 @@ wire_api = "responses"
     }
 
     #[test]
+    fn managed_auth_ownership_ignores_only_cli_login_bookkeeping() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let auth_path = temp.path().join("auth.json");
+        let managed = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "access_token": "managed-access",
+                "refresh_token": "managed-refresh",
+                "id_token": "managed-id",
+                "account_id": "managed-account"
+            },
+            "last_refresh": "2026-12-11T00:00:00Z"
+        });
+        write_optional_json(&auth_path, Some(&managed)).expect("managed auth");
+        let expected_hash = hash_file(&auth_path).expect("hash");
+        let snapshot_path = temp.path().join("managed-auth.json");
+        fs::copy(&auth_path, &snapshot_path).expect("snapshot");
+        let mut current = managed.clone();
+        current["tokens"]["login_owner_id"] = serde_json::json!("codex-managed-login");
+        current["tokens"]["oauth_provenance"] = serde_json::json!({"source": "codex"});
+        write_optional_json(&auth_path, Some(&current)).expect("CLI metadata");
+        let backup = ManagedConfigBackup {
+            auth_write_hash: Some(expected_hash.clone()),
+            auth_write_snapshot: Some("managed-auth.json".to_string()),
+            ..ManagedConfigBackup::default()
+        };
+        assert!(managed_auth_write_matches(&backup, temp.path()).expect("ownership"));
+        assert!(!managed_auth_matches(temp.path(), &expected_hash, None).expect("no snapshot"));
+
+        for pointer in [
+            "/tokens/access_token",
+            "/tokens/refresh_token",
+            "/tokens/id_token",
+            "/tokens/account_id",
+            "/auth_mode",
+            "/OPENAI_API_KEY",
+            "/last_refresh",
+        ] {
+            let mut changed = current.clone();
+            *changed.pointer_mut(pointer).expect("existing field") = serde_json::json!("external");
+            write_optional_json(&auth_path, Some(&changed)).expect("external change");
+            assert!(
+                !managed_auth_write_matches(&backup, temp.path()).expect("changed ownership"),
+                "must not ignore {pointer}"
+            );
+        }
+        for (pointer, key) in [("/tokens", "unknown_metadata"), ("", "login_owner_id")] {
+            let mut changed = current.clone();
+            changed.pointer_mut(pointer).expect("object")[key] = serde_json::json!("external");
+            write_optional_json(&auth_path, Some(&changed)).expect("external metadata");
+            assert!(!managed_auth_write_matches(&backup, temp.path()).expect("unknown metadata"));
+        }
+        write_optional_json(&auth_path, Some(&current)).expect("CLI metadata");
+        write_optional_json(&snapshot_path, Some(&current)).expect("tampered snapshot");
+        assert!(!managed_auth_write_matches(&backup, temp.path()).expect("snapshot integrity"));
+    }
+
+    #[test]
+    fn managed_auth_restore_after_cli_bookkeeping_restores_original_login() {
+        for previous_auth_exists in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let auth_path = temp.path().join("auth.json");
+            let original = serde_json::json!({"OPENAI_API_KEY": "original-api-key"});
+            let mut managed = serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"access_token": "managed-access", "account_id": "managed-account"}
+            });
+            write_optional_json(&auth_path, Some(&managed)).expect("managed auth");
+            let expected_hash = hash_file(&auth_path).expect("hash");
+            fs::copy(&auth_path, temp.path().join("managed-auth.json")).expect("snapshot");
+            write_optional_json(&temp.path().join("original-auth.json"), Some(&original))
+                .expect("original auth");
+            managed["tokens"]["login_owner_id"] = serde_json::json!("codex-managed-login");
+            managed["tokens"]["oauth_provenance"] = serde_json::json!("codex");
+            write_optional_json(&auth_path, Some(&managed)).expect("CLI metadata");
+
+            restore_managed_auth(
+                temp.path(),
+                previous_auth_exists,
+                Some("original-auth.json"),
+                &expected_hash,
+                Some("managed-auth.json"),
+            )
+            .expect("restore managed auth");
+
+            if previous_auth_exists {
+                assert_eq!(
+                    read_json_value(&auth_path).expect("restored auth"),
+                    original
+                );
+            } else {
+                assert!(
+                    !auth_path.exists(),
+                    "must not leave a bookkeeping-only login"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn managed_relay_oauth_mirror_tracks_refreshes_without_overwriting_user_auth() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source_auth_path = temp.path().join("official-source.json");
@@ -5322,6 +5480,11 @@ wire_api = "responses"
                 .as_deref(),
             Some("official-account")
         );
+
+        let mut cli_auth = read_json_value(&temp.path().join("auth.json")).expect("managed auth");
+        cli_auth["tokens"]["login_owner_id"] = serde_json::json!("codex-managed-login");
+        cli_auth["tokens"]["oauth_provenance"] = serde_json::json!({"source": "codex"});
+        write_optional_json(&temp.path().join("auth.json"), Some(&cli_auth)).expect("CLI metadata");
 
         fs::write(
             &source_auth_path,

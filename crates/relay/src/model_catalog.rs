@@ -27,15 +27,17 @@ pub(crate) fn merge_codex_catalogs(primary: &mut Value, catalogs: Vec<Value>) {
     // Provider affinity or round-robin must not change the model picker's order.
     models.sort_by(|a, b| {
         let rank = |value: &Value| match value.get("slug").and_then(Value::as_str).unwrap_or("") {
-            "gpt-6.1-sol" => 0,
-            "gpt-6.1-terra" => 1,
-            "gpt-6-astra" => 2,
-            "gpt-6-sol" => 3,
-            "gpt-6-luna" => 4,
-            "gpt-5.6-sol" => 5,
-            "gpt-5.6-terra" => 6,
-            "gpt-5.6-luna" => 7,
-            _ => 8,
+            "gpt-6.2-sol" => 0,
+            "gpt-6.2-astra" => 1,
+            "gpt-6.1-sol" => 2,
+            "gpt-6.1-terra" => 3,
+            "gpt-6-astra" => 4,
+            "gpt-6-sol" => 5,
+            "gpt-6-luna" => 6,
+            "gpt-5.6-sol" => 7,
+            "gpt-5.6-terra" => 8,
+            "gpt-5.6-luna" => 9,
+            _ => 10,
         };
         rank(a)
             .cmp(&rank(b))
@@ -76,7 +78,7 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
             model["slug"] = json!(slug);
             model["display_name"] = json!(slug);
             model["description"] = json!(slug);
-            if matches!(slug, "gpt-6.1-sol" | "gpt-6.1-terra") {
+            if codex_companion_core::known_codex_context_limits(slug).is_some() {
                 if let Some(fields) = model.as_object_mut() {
                     for field in [
                         "context_window",
@@ -101,6 +103,31 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
                     });
                 }
             }
+            // Some /v1/models gateways include real capabilities beside id.
+            // Prefer them to our structural fallback, including unknown GPTs.
+            for field in [
+                "display_name",
+                "description",
+                "context_window",
+                "max_context_window",
+                "auto_compact_token_limit",
+                "supported_reasoning_levels",
+                "default_reasoning_level",
+                "input_modalities",
+                "multi_agent_version",
+                "comp_hash",
+                "supports_image_detail_original",
+                "supports_parallel_tool_calls",
+                "supports_reasoning_summaries",
+                "use_responses_lite",
+                "tool_mode",
+                "visibility",
+                "supported_in_api",
+            ] {
+                if let Some(value) = item.get(field) {
+                    model[field] = value.clone();
+                }
+            }
             codex_companion_core::repair_codex_model_metadata(&mut model);
             Some(model)
         })
@@ -111,6 +138,26 @@ pub(crate) fn adapt_codex_model_catalog(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_gpt_models_rank_first_and_keep_provider_metadata() {
+        let mut catalog = json!({"data":[{"id":"gpt-6.2-astra"},{"id":"gpt-6.1-sol"},
+            {"id":"gpt-6.2-sol","context_window":1_050_000,"max_context_window":1_050_000,
+                "auto_compact_token_limit":800_000,"default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"high"}],"comp_hash":"next","use_responses_lite":true}]});
+        merge_codex_catalogs(&mut catalog, vec![]);
+        let sol = &catalog["models"][0];
+        assert_eq!(sol["slug"], "gpt-6.2-sol");
+        assert_eq!(sol["context_window"], 1_050_000);
+        assert_eq!(sol["auto_compact_token_limit"], 800_000);
+        assert_eq!(
+            sol["supported_reasoning_levels"],
+            json!([{"effort":"high"}])
+        );
+        assert_eq!(sol["comp_hash"], "next");
+        assert_eq!(sol["use_responses_lite"], true);
+        assert_eq!(catalog["models"][1]["slug"], "gpt-6.2-astra");
+        assert_eq!(catalog["models"][1]["default_reasoning_level"], "low");
+    }
+
     #[test]
     fn native_generic_gpt6_entries_gain_reasoning_without_changing_membership() {
         let mut catalog = json!({"models":[{"slug":"gpt-6-sol", "supported_reasoning_levels":[{"effort":"none"}],"default_reasoning_level":"none"}]});

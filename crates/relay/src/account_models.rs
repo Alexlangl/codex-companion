@@ -70,7 +70,9 @@ pub(crate) fn allowed(store: &ApiServiceStore, provider: &ProviderConfig, model:
         .get(model)
         .map(String::as_str)
         .unwrap_or(model);
-    if !chatgpt_plan::is_chatgpt_plan(provider) && native_reserve_model(model) {
+    if !chatgpt_plan::is_chatgpt_plan(provider)
+        && (native_reserve_model(model) || model == "codex-auto-review")
+    {
         return true;
     }
     match store

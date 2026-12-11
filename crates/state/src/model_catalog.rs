@@ -49,11 +49,6 @@ pub(crate) fn normalized_model_slugs(
 pub(crate) fn build_model_catalog(codex_dir: &Path, model_slugs: &[String]) -> Result<Vec<u8>> {
     let fallback = fallback_template()?;
     let cached_models = load_cached_models(codex_dir);
-    let cached_template = cached_models
-        .iter()
-        .find(|model| model_slug(model) == Some(DEFAULT_MODEL_SLUG))
-        .cloned();
-
     let models = model_slugs
         .iter()
         .enumerate()
@@ -63,25 +58,32 @@ pub(crate) fn build_model_catalog(codex_dir: &Path, model_slugs: &[String]) -> R
                 .find(|model| model_slug(model).is_some_and(|value| value == slug))
                 .cloned();
             let exact_match = exact.is_some();
-            let mut entry = exact
-                .or_else(|| cached_template.clone())
-                .unwrap_or_else(|| fallback.clone());
-            if exact_match && slug == "gpt-6.1-terra" {
+            let mut entry = exact.unwrap_or_else(|| fallback.clone());
+            // Repair the exact model before filling structural defaults. Never
+            // copy another cached model's context, instructions, or capabilities.
+            if exact_match {
+                codex_companion_core::repair_codex_model_metadata(&mut entry);
+            } else if codex_companion_core::known_codex_context_limits(slug).is_some() {
+                for field in [
+                    "context_window",
+                    "max_context_window",
+                    "auto_compact_token_limit",
+                    "default_reasoning_level",
+                    "supported_reasoning_levels",
+                ] {
+                    entry.as_object_mut().unwrap().remove(field);
+                }
+                entry["slug"] = json!(slug);
                 codex_companion_core::repair_codex_model_metadata(&mut entry);
             }
+            let had_multi_agent = entry.get("multi_agent_version").is_some() && exact_match;
+            let had_reasoning = entry.get("supported_reasoning_levels").is_some() && exact_match;
             merge_missing_fields(&mut entry, &fallback);
-            if !exact_match && matches!(slug.as_str(), "gpt-6.1-sol" | "gpt-6.1-terra") {
-                if let Some(fields) = entry.as_object_mut() {
-                    for field in [
-                        "context_window",
-                        "max_context_window",
-                        "auto_compact_token_limit",
-                        "default_reasoning_level",
-                        "supported_reasoning_levels",
-                    ] {
-                        fields.remove(field);
-                    }
-                }
+            if exact_match && !had_multi_agent {
+                entry.as_object_mut().unwrap().remove("multi_agent_version");
+            }
+            if exact_match && !had_reasoning {
+                remove_ultra_reasoning(entry.as_object_mut().unwrap());
             }
             customize_entry(&mut entry, slug, priority, exact_match);
             codex_companion_core::repair_codex_model_metadata(&mut entry);
@@ -147,6 +149,10 @@ fn customize_entry(entry: &mut Value, slug: &str, priority: usize, exact_match: 
     entry.insert("availability_nux".to_string(), Value::Null);
     entry.insert("upgrade".to_string(), Value::Null);
 
+    if exact_match {
+        // Native catalogs are authoritative, including newly introduced models.
+        return;
+    }
     if known_ultra_model(slug) {
         ensure_ultra_reasoning(entry);
         entry.insert(
@@ -200,6 +206,69 @@ fn remove_ultra_reasoning(entry: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_and_future_native_models_keep_their_capabilities() {
+        let temp = tempfile::tempdir().unwrap();
+        let slugs = [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-next",
+        ];
+        let models = slugs.iter().map(|slug|json!({"slug":slug,"display_name":"Native name",
+            "context_window":500_000,"max_context_window":872_000,"auto_compact_token_limit":430_000,
+            "supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"}],"default_reasoning_level":"ultra",
+            "multi_agent_version":"v3","comp_hash":"next-format","input_modalities":["text"],"use_responses_lite":true})).collect::<Vec<_>>();
+        fs::write(
+            temp.path().join(MODELS_CACHE_FILENAME),
+            json!({"models":models}).to_string(),
+        )
+        .unwrap();
+        let catalog: Value = serde_json::from_slice(
+            &build_model_catalog(temp.path(), &slugs.map(str::to_owned)).unwrap(),
+        )
+        .unwrap();
+        for model in catalog["models"].as_array().unwrap() {
+            assert_eq!(model["multi_agent_version"], "v3");
+            assert_eq!(model["default_reasoning_level"], "ultra");
+            assert_eq!(model["input_modalities"], json!(["text"]));
+            assert_eq!(model["context_window"], 500_000);
+            assert_eq!(model["auto_compact_token_limit"], 430_000);
+            assert_eq!(model["comp_hash"], "next-format");
+            assert_eq!(model["use_responses_lite"], true);
+        }
+    }
+
+    #[test]
+    fn new_models_do_not_borrow_old_cached_model_capabilities() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(MODELS_CACHE_FILENAME),
+            json!({"models":[{
+            "slug":"gpt-5.6-sol","context_window":64_000,"input_modalities":["text"],
+            "base_instructions":"old model instructions","tool_mode":"old"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let catalog: Value = serde_json::from_slice(
+            &build_model_catalog(temp.path(), &["gpt-6.2-sol".into(), "gpt-6.2-astra".into()])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(catalog["models"][0]["context_window"], 500_000);
+        assert_eq!(catalog["models"][1]["context_window"], 272_000);
+        for model in catalog["models"].as_array().unwrap() {
+            assert_eq!(model["multi_agent_version"], "v2");
+            assert_ne!(model["base_instructions"], "old model instructions");
+            assert!(model["input_modalities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "image"));
+        }
+    }
+
     #[test]
     fn stale_gpt6_none_reasoning_is_repaired_when_generating_catalog() {
         let temp = tempfile::tempdir().unwrap();
@@ -359,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn known_ultra_model_overrides_stale_cached_multi_agent_version() {
+    fn exact_native_reasoning_and_multi_agent_version_are_preserved() {
         let temp = tempfile::tempdir().expect("tempdir");
         fs::write(
             temp.path().join(MODELS_CACHE_FILENAME),
@@ -382,12 +451,11 @@ mod tests {
         let catalog: Value = serde_json::from_slice(&bytes).expect("json");
         let model = &catalog["models"][0];
 
-        assert_eq!(model["multi_agent_version"], "v2");
-        assert!(model["supported_reasoning_levels"]
-            .as_array()
-            .expect("levels")
-            .iter()
-            .any(|level| level["effort"] == "ultra"));
+        assert_eq!(model["multi_agent_version"], "v1");
+        assert_eq!(
+            model["supported_reasoning_levels"],
+            json!([{"effort":"max"}])
+        );
     }
 
     #[test]

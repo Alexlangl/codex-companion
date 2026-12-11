@@ -829,12 +829,19 @@ async fn proxy_dispatch(
                 if let Err(error) = preflight {
                     let failure = classify_failure(None, &error.classification_text());
                     let message = error.to_string();
-                    let downstream_status =
-                        if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(&provider) {
-                            crate::plan_request::error_status(&message)
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        };
+                    let context_length_failure =
+                        codex_companion_health::is_context_length_failure(&message);
+                    let request_size_failure =
+                        codex_companion_health::is_request_size_failure(None, &message);
+                    let downstream_status = if context_length_failure {
+                        StatusCode::BAD_REQUEST
+                    } else if request_size_failure {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(&provider) {
+                        crate::plan_request::error_status(&message)
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
                     if codex_companion_health::is_content_moderation_failure(&message) {
                         record_request_attempt_finish(
                             &state,
@@ -912,7 +919,13 @@ async fn proxy_dispatch(
                     );
                     return Ok(api_error_response(
                         downstream_status,
-                        failure_error_code(&failure.kind),
+                        if context_length_failure {
+                            "context_length_exceeded"
+                        } else if request_size_failure {
+                            "upstream_request_too_large"
+                        } else {
+                            failure_error_code(&failure.kind)
+                        },
                         &message,
                     ));
                 }
@@ -1121,6 +1134,10 @@ async fn proxy_dispatch(
                     ))
                     .max();
                 let upstream_payload_too_large = status == StatusCode::PAYLOAD_TOO_LARGE;
+                let request_size_failure = codex_companion_health::is_request_size_failure(
+                    Some(status.as_u16()),
+                    &body_text,
+                );
                 let request_incompatible = status == StatusCode::BAD_REQUEST;
                 let client_version_incompatible =
                     is_codex_client_version_incompatible(status, &body_text);
@@ -1157,9 +1174,7 @@ async fn proxy_dispatch(
                     format!("上游返回 {}: {}", status, compact_error_body(&body_text))
                 };
                 if failure.kind == HealthFailureKind::AuthFailed
-                    || (!upstream_payload_too_large
-                        && !request_incompatible
-                        && !compact_unsupported)
+                    || (!request_size_failure && !request_incompatible && !compact_unsupported)
                 {
                     record_provider_failure(
                         &state,
@@ -1187,11 +1202,11 @@ async fn proxy_dispatch(
                     attempt_started_at,
                     Some(&message),
                 );
-                // 上游在尚未提交任何响应前返回了明确的 HTTP 失败。无论本地能否
-                // 精确识别其语义，都应给组内下一个 provider 一个机会；否则诸如
-                // 404/405/422 的兼容层差异会直接终止 Codex 对话。
+                // Compatibility failures may try another provider before output.
+                // Oversized requests require client compaction, not account replay.
                 let can_retry = !codex_companion_provider::chatgpt_plan::is_chatgpt_plan(&provider)
                     && !client_version_incompatible
+                    && !request_size_failure
                     && !codex_companion_health::is_content_moderation_failure(&body_text)
                     && index + 1 < candidate_count
                     && group.fallback_enabled;
@@ -1224,6 +1239,8 @@ async fn proxy_dispatch(
                     status,
                     if client_version_incompatible {
                         "client_version_unsupported"
+                    } else if codex_companion_health::is_context_length_failure(&body_text) {
+                        "context_length_exceeded"
                     } else if upstream_payload_too_large {
                         "upstream_request_too_large"
                     } else if request_incompatible {
@@ -2643,55 +2660,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falls_back_when_upstream_rejects_request_body_as_too_large() {
-        let provider_a_hits = Arc::new(AtomicUsize::new(0));
-        let provider_b_hits = Arc::new(AtomicUsize::new(0));
-        let provider_a_url = spawn_mock_server(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "<html>request too large</html>",
-            Some(provider_a_hits.clone()),
-        )
-        .await;
-        let provider_b_url = spawn_mock_server(
-            StatusCode::OK,
-            r#"{"object":"list","data":[]}"#,
-            Some(provider_b_hits.clone()),
-        )
-        .await;
-        let store = store_with_group(vec![
-            provider("small-gateway", &provider_a_url),
-            provider("large-gateway", &provider_b_url),
-        ]);
+    async fn oversized_requests_stop_before_another_provider_is_charged() {
+        for (status, error) in [
+            (StatusCode::PAYLOAD_TOO_LARGE, "<html>request too large</html>"),
+            (StatusCode::BAD_REQUEST, r#"{"error":{"code":"context_length_exceeded"}}"#),
+            (StatusCode::OK, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\"}}}\n\n"),
+        ] {
+            let provider_a_hits = Arc::new(AtomicUsize::new(0));
+            let provider_b_hits = Arc::new(AtomicUsize::new(0));
+            let provider_a_url = if status == StatusCode::OK {
+                spawn_sse_mock_server(error, Some(provider_a_hits.clone())).await
+            } else { spawn_mock_server(
+                status,
+                error,
+                Some(provider_a_hits.clone()),
+            )
+            .await };
+            let provider_b_url = spawn_mock_server(
+                StatusCode::OK,
+                r#"{"object":"list","data":[]}"#,
+                Some(provider_b_hits.clone()),
+            )
+            .await;
+            let store = store_with_group(vec![
+                provider("small-gateway", &provider_a_url),
+                provider("large-gateway", &provider_b_url),
+            ]);
 
-        let response = proxy_inner(
-            RelayState::new(store.clone(), reqwest::Client::new()),
-            Method::GET,
-            "/v1/models".parse().expect("uri"),
-            HeaderMap::new(),
-            Bytes::new(),
-        )
-        .await
-        .expect("proxy");
+            let response = proxy_inner(
+                RelayState::new(store.clone(), reqwest::Client::new()),
+                Method::POST,
+                "/v1/responses".parse().expect("uri"),
+                HeaderMap::new(),
+                Bytes::from_static(br#"{"model":"gpt-test","input":"hello"}"#),
+            )
+            .await
+            .expect("proxy");
 
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-codex-companion-provider")
-                .and_then(|value| value.to_str().ok()),
-            Some("large-gateway")
-        );
-        assert_eq!(provider_a_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(provider_b_hits.load(Ordering::SeqCst), 1);
-        assert!(!store
-            .load()
-            .expect("config")
-            .health
-            .contains_key("small-gateway"));
-        let events =
-            std::fs::read_to_string(store.data_dir().join("relay/events.jsonl")).expect("events");
-        assert!(events.contains("上游 Provider small-gateway 返回 413"));
-        assert!(events.contains("\"kind\":\"fallback\""));
+            assert_eq!(response.status(), if status == StatusCode::OK {StatusCode::BAD_REQUEST} else {status});
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"]["code"], if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "upstream_request_too_large"
+            } else { "context_length_exceeded" });
+            assert_eq!(provider_a_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(provider_b_hits.load(Ordering::SeqCst), 0);
+            assert!(!store
+                .load()
+                .expect("config")
+                .health
+                .contains_key("small-gateway"));
+            let events =
+                std::fs::read_to_string(store.data_dir().join("relay/events.jsonl")).expect("events");
+            assert!(!events.contains("\"kind\":\"fallback\""));
+        }
     }
 
     #[tokio::test]
@@ -4467,6 +4489,59 @@ mod tests {
                 assert_ne!(health.status, HealthStatusKind::Cooldown);
             }
         }
+    }
+
+    #[test]
+    fn hidden_free_review_remains_available_under_quota_reserve() {
+        let mut official = provider("official", "https://chatgpt.com/backend-api/codex");
+        official.kind = ProviderKind::OfficialCodex;
+        let store = store_with_group(vec![official.clone()]);
+        store
+            .update(|config| {
+                config.relay.account_protection.providers.insert(
+                    official.id.clone(),
+                    codex_companion_core::AccountPolicy {
+                        quota_reserve: Some(codex_companion_core::QuotaReserve {
+                            hourly_threshold_percent: 10,
+                            weekly_threshold_percent: 10,
+                        }),
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let state = RelayState::new(store.clone(), reqwest::Client::new());
+        crate::account_models::cache(
+            &state.api_service,
+            &official,
+            &serde_json::json!({"models":[{"slug":"gpt-6.2-sol"}]}),
+        )
+        .unwrap();
+        assert!(!provider_available(&state, &official, Some("gpt-6.2-sol")));
+        assert!(provider_available(
+            &state,
+            &official,
+            Some("codex-auto-review")
+        ));
+        store
+            .update(|config| {
+                config.health.insert(
+                    official.id.clone(),
+                    ProviderHealth {
+                        status: HealthStatusKind::AuthFailed,
+                        last_failure_kind: Some(HealthFailureKind::AuthFailed),
+                        ..ProviderHealth::default()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(!provider_available(
+            &state,
+            &official,
+            Some("codex-auto-review")
+        ));
     }
 
     #[test]

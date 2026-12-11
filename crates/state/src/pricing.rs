@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const PRICING_AS_OF: &str = "2026-10-26";
+pub const PRICING_AS_OF: &str = "2026-12-11";
 
 pub fn read_pricing_settings(data_dir: &Path) -> Result<PricingSettingsSnapshot> {
     let path = data_dir.join("model-pricing.json");
@@ -188,6 +188,8 @@ impl PricingCatalog {
             override_path: None,
         };
         for (model, input, cached_input, cache_write_input, output) in [
+            ("gpt-6.2-sol", "2.00", "0.10", "2.50", "10.00"),
+            ("gpt-6.2-astra", "8.00", "0.40", "10.00", "40.00"),
             ("gpt-6.1-sol", "2.00", "0.10", "2.50", "10.00"),
             ("gpt-6.1-terra", "1.00", "0.05", "1.25", "5.00"),
             ("gpt-6-astra", "10.00", "1.00", "12.50", "50.00"),
@@ -213,7 +215,13 @@ impl PricingCatalog {
                 decimal(output),
                 matches!(
                     model,
-                    "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+                    "gpt-6.2-sol"
+                        | "gpt-6.2-astra"
+                        | "gpt-6.1-sol"
+                        | "gpt-6.1-terra"
+                        | "gpt-6-astra"
+                        | "gpt-6-sol"
+                        | "gpt-6-luna"
                 ),
                 &[],
             );
@@ -580,6 +588,8 @@ mod tests {
     fn current_openai_snapshot_prices_new_sol_and_existing_models() {
         let catalog = PricingCatalog::builtin();
         for (model, input, cached_input, cache_write_input, output) in [
+            ("gpt-6.2-sol", "2.00", "0.10", "2.50", "10.00"),
+            ("gpt-6.2-astra", "8.00", "0.40", "10.00", "40.00"),
             ("gpt-6.1-sol", "2.00", "0.10", "2.50", "10.00"),
             ("gpt-6.1-terra", "1.00", "0.05", "1.25", "5.00"),
             ("gpt-6-astra", "10.00", "1.00", "12.50", "50.00"),
@@ -597,6 +607,22 @@ mod tests {
                 decimal(cache_write_input)
             );
             assert_eq!(pricing.output_per_million, decimal(output));
+        }
+    }
+
+    #[test]
+    fn gpt_6_2_pricing_includes_cached_tokens_in_long_context_threshold() {
+        let catalog = PricingCatalog::builtin();
+        for (model, input, output, cached) in [
+            ("gpt-6.2-sol", "0.4", "1.5", "0.0344002"),
+            ("gpt-6.2-astra", "1.6", "6", "0.1376008"),
+        ] {
+            let (_, cost) = catalog
+                .estimate(model, None, 100_000, 72_001 + 100_000, 0, 100_000)
+                .unwrap();
+            assert_eq!(cost.fresh_input_usd, decimal(input));
+            assert_eq!(cost.output_usd, decimal(output));
+            assert_eq!(cost.cached_input_usd, decimal(cached));
         }
     }
 

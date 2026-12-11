@@ -73,6 +73,20 @@ pub fn account_policy_block_reason(
             return Some("account_model_excluded");
         }
     }
+    // Free Codex permission auto-review is not generation quota. Keep explicit
+    // user exclusions above, as well as authentication and routing checks.
+    if provider.kind == ProviderKind::OfficialCodex
+        && model.is_some_and(|model| {
+            provider
+                .model_map
+                .get(model)
+                .map(String::as_str)
+                .unwrap_or(model)
+                == "codex-auto-review"
+        })
+    {
+        return None;
+    }
     let reserve = account_policy?.quota_reserve.as_ref()?;
     if provider.kind != ProviderKind::OfficialCodex {
         return None;
@@ -194,6 +208,40 @@ mod tests {
         assert_eq!(
             account_policy_block_reason(&policy, &p, None, now),
             Some("quota_window_unknown")
+        );
+    }
+
+    #[test]
+    fn free_auto_review_bypasses_quota_reserve_but_not_explicit_exclusions() {
+        let now = Utc::now();
+        let mut p = provider();
+        p.model_map
+            .insert("review-alias".into(), "codex-auto-review".into());
+        let mut policy = AccountProtection::default();
+        policy.providers.insert(
+            p.id.clone(),
+            AccountPolicy {
+                quota_reserve: Some(QuotaReserve {
+                    hourly_threshold_percent: 10,
+                    weekly_threshold_percent: 10,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            account_policy_block_reason(&policy, &p, Some("gpt-6.2-sol"), now),
+            Some("quota_snapshot_unknown")
+        );
+        for name in ["codex-auto-review", "review-alias"] {
+            assert_eq!(
+                account_policy_block_reason(&policy, &p, Some(name), now),
+                None
+            );
+        }
+        policy.excluded_models.push("codex-auto-review".into());
+        assert_eq!(
+            account_policy_block_reason(&policy, &p, Some("review-alias"), now),
+            Some("account_model_excluded")
         );
     }
 

@@ -13,7 +13,7 @@ use codex_companion_core::{
     ApiClient, HealthStatusKind, ProviderConfig, ProviderKind, COMPANION_RELAY_BEARER_TOKEN,
 };
 use codex_companion_health::{
-    classify_failure, mark_failure, normalize_expired_cooldown,
+    classify_failure, is_request_size_failure, mark_failure, normalize_expired_cooldown,
     repair_legacy_auth_misclassification, FailureClassification,
 };
 use codex_companion_provider::{
@@ -121,6 +121,7 @@ pub(crate) async fn responses_websocket(
         None,
         &mut None,
         preferred_provider.as_deref(),
+        true,
     )
     .await
     {
@@ -701,7 +702,8 @@ async fn connect_candidate_websocket(
     candidates: Vec<ProviderConfig>,
 ) -> Result<(ProviderConfig, UpstreamWebSocket), String> {
     let (_, provider, upstream) =
-        connect_candidate_websocket_from(state, &candidates, 0, None, &mut None, None).await?;
+        connect_candidate_websocket_from(state, &candidates, 0, None, &mut None, None, true)
+            .await?;
     Ok((provider, upstream.websocket))
 }
 
@@ -712,6 +714,7 @@ async fn connect_candidate_websocket_from(
     replay: Option<&ClientMessage>,
     audit: &mut Option<WebSocketRequestAudit>,
     preferred_provider: Option<&str>,
+    send_replay: bool,
 ) -> Result<(usize, ProviderConfig, ConnectedWebSocket), String> {
     let mut last_error = None;
     let mut remaining = candidates
@@ -759,7 +762,7 @@ async fn connect_candidate_websocket_from(
                 if !websocket_provider_available(state, provider, replay) {
                     continue;
                 }
-                if let Some(frame) = replay {
+                if let Some(frame) = replay.filter(|_| send_replay) {
                     if let Err(error) = upstream
                         .websocket
                         .send(client_to_upstream_for_provider(
@@ -816,6 +819,12 @@ async fn connect_next_websocket(
     replay: Option<&ClientMessage>,
     audit: &mut Option<WebSocketRequestAudit>,
 ) -> Result<(usize, ProviderConfig, ConnectedWebSocket), String> {
+    if replay
+        .and_then(frame_json)
+        .is_some_and(|value| crate::websocket_history::has_opaque_history(&value))
+    {
+        return Err("加密历史需要原账号，不能切换到其他账号重放".into());
+    }
     let mut last_error = None;
     let mut remaining = (1..=candidates.len())
         .map(|offset| (current_index + offset) % candidates.len())
@@ -1042,6 +1051,7 @@ async fn bridge_websocket(
     let mut session_model: Option<String> = None;
     let mut session_tools: Option<Value> = None;
     let mut connection_responses = HashSet::<String>::new();
+    let mut continuation_history = crate::websocket_history::ContinuationHistory::default();
     let mut attempted = HashSet::from([candidate_index]);
     let mut request_guard = state.begin_provider_request(&provider.id);
     request_guard.account_permit = Some(permit);
@@ -1093,7 +1103,7 @@ async fn bridge_websocket(
                     break;
                 };
                 let message = inherit_session_model(message, session_model.as_deref());
-                let message = inherit_session_tools(message, &mut session_tools, lite);
+                let mut message = inherit_session_tools(message, &mut session_tools, lite);
                 let response_create = frame_has_type(&message, "response.create");
                 if frame_has_type(&message, "session.update")
                     && !websocket_provider_available(&state, &provider, Some(&message))
@@ -1130,10 +1140,22 @@ async fn bridge_websocket(
                         }
                     }
                 }
-                if response_create
-                    && !websocket_provider_available(&state, &provider, Some(&message))
-                {
-                    discard_upstream_connection(&mut upstream_sink, &mut upstream_stream);
+                let route_unavailable = response_create
+                    && !websocket_provider_available(&state, &provider, Some(&message));
+                if response_create && (route_unavailable || upstream_sink.is_none()) {
+                    let expanded =
+                        frame_json(&message).and_then(|value| continuation_history.expand(value));
+                    let usable = expanded
+                        .filter(|value| !crate::websocket_history::has_opaque_history(value));
+                    if let Some(value) = usable {
+                        message = ClientMessage::Text(value.to_string().into());
+                    } else {
+                        let _ = client_sink.send(websocket_failed_event("原账号不可用且无法安全重建完整历史；请恢复原账号额度，或使用完整明文历史重新发起请求")).await;
+                        continue;
+                    }
+                    if route_unavailable {
+                        discard_upstream_connection(&mut upstream_sink, &mut upstream_stream);
+                    }
                 }
                 let starts_tracked_response = response_create && pending.request.is_none();
                 if starts_tracked_response {
@@ -1175,7 +1197,11 @@ async fn bridge_websocket(
                 let response_cancel = frame_has_type(&message, "response.cancel");
                 let close = matches!(message, ClientMessage::Close(_));
                 if starts_tracked_response {
-                    pending.begin(message.clone());
+                    let replay = frame_json(&message)
+                        .and_then(|value| continuation_history.expand(value))
+                        .map(|value| ClientMessage::Text(value.to_string().into()))
+                        .unwrap_or_else(|| message.clone());
+                    pending.begin(replay);
                     if codex_companion_provider::chatgpt_plan::is_chatgpt_plan(&provider) {
                         let bytes = match &message {
                             ClientMessage::Text(t) => t.as_bytes(),
@@ -1225,8 +1251,9 @@ async fn bridge_websocket(
                         &mut upstream_sink,
                         &mut upstream_stream,
                         &mut oauth_access_token,
-                        None,
+                        Some(&message),
                         &mut pending.audit,
+                        false,
                     )
                     .await
                     {
@@ -1353,6 +1380,7 @@ async fn bridge_websocket(
                             &mut oauth_access_token,
                             Some(&message),
                             &mut pending.audit,
+                            true,
                         )
                         .await
                         {
@@ -1568,6 +1596,24 @@ async fn bridge_websocket(
                     matches!(&upstream_event, WebSocketUpstreamEvent::Failure { .. });
                 match upstream_event {
                     WebSocketUpstreamEvent::Failure { detail, status } => {
+                        if is_request_size_failure(status, &detail) {
+                            let code = if codex_companion_health::is_context_length_failure(&detail)
+                            {
+                                "context_length_exceeded"
+                            } else {
+                                "request_too_large"
+                            };
+                            let detail = "上游拒绝请求大小或上下文长度，请压缩会话、移除大段日志/图片，或新建会话";
+                            if let Some(audit) = pending.audit.as_mut() {
+                                audit.finish(Some(413), "rejected", Some(detail));
+                            }
+                            let _ = client_sink
+                                .send(websocket_failed_event_with_code(detail, code))
+                                .await;
+                            pending.clear();
+                            continue;
+                        }
+
                         if pending.can_replay()
                             && !pending.history_recovery_attempted
                             && !codex_companion_provider::chatgpt_plan::is_chatgpt_plan(&provider)
@@ -1746,6 +1792,17 @@ async fn bridge_websocket(
                         pending.mark_output_started();
                     }
                     WebSocketUpstreamEvent::Terminal => {
+                        if let Some(request) = pending.request.as_ref().and_then(frame_json) {
+                            let bytes = match &upstream_message {
+                                UpstreamMessage::Text(t) => t.as_bytes(),
+                                UpstreamMessage::Binary(b) => b.as_ref(),
+                                _ => &[],
+                            };
+                            if let Ok(mut event) = serde_json::from_slice(bytes) {
+                                pending.tool_identity.restore(&mut event);
+                                continuation_history.record(request, &event);
+                            }
+                        }
                         if let Some(audit) = pending.audit.as_mut() {
                             let bytes = match &upstream_message {
                                 UpstreamMessage::Text(text) => text.as_bytes(),
@@ -1783,7 +1840,7 @@ async fn bridge_websocket(
                     WebSocketUpstreamEvent::Other => {}
                 }
 
-                if pending.request.is_some() && !pending.visible_output {
+                if pending.request.is_some() && !pending.visible_output && !terminal_failure {
                     if !pending.buffer(upstream_message) {
                         let detail = "上游 WebSocket 在可见输出前发送了过多元数据";
                         if recover_websocket_before_output(
@@ -1818,7 +1875,7 @@ async fn bridge_websocket(
                     }
                     continue;
                 }
-                if pending.visible_output
+                if (pending.visible_output || terminal_failure)
                     && flush_pending_messages(&mut client_sink, &mut pending)
                         .await
                         .is_err()
@@ -1945,7 +2002,11 @@ impl PendingWebSocketResponse {
     }
 
     fn can_replay(&self) -> bool {
-        self.request.is_some() && !self.visible_output && !self.replay_blocked
+        self.request
+            .as_ref()
+            .is_some_and(|request| frame_previous_response(request).is_none())
+            && !self.visible_output
+            && !self.replay_blocked
     }
 
     fn mark_replayed(&mut self) {
@@ -2264,10 +2325,12 @@ async fn reconnect_websocket_from_start(
     oauth_access_token: &mut Option<String>,
     replay: Option<&ClientMessage>,
     audit: &mut Option<WebSocketRequestAudit>,
+    send_replay: bool,
 ) -> Result<(), String> {
     request_guard.account_permit.take();
     let (next_index, next_provider, next_upstream) =
-        connect_candidate_websocket_from(state, candidates, 0, replay, audit, None).await?;
+        connect_candidate_websocket_from(state, candidates, 0, replay, audit, None, send_replay)
+            .await?;
     install_websocket_connection(
         state,
         candidate_index,
@@ -2485,6 +2548,10 @@ fn websocket_message_size(message: &UpstreamMessage) -> usize {
 }
 
 fn websocket_failed_event(detail: &str) -> ClientMessage {
+    websocket_failed_event_with_code(detail, "upstream_websocket_failed")
+}
+
+fn websocket_failed_event_with_code(detail: &str, code: &str) -> ClientMessage {
     let event = json!({
         "type": "response.failed",
         "response": {
@@ -2493,7 +2560,7 @@ fn websocket_failed_event(detail: &str) -> ClientMessage {
             "status": "failed",
             "output": [],
             "error": {
-                "code": "upstream_websocket_failed",
+                "code": code,
                 "message": detail,
             }
         }
@@ -2585,6 +2652,15 @@ fn client_message_to_upstream(message: ClientMessage) -> UpstreamMessage {
         ClientMessage::Pong(bytes) => UpstreamMessage::Pong(bytes),
         ClientMessage::Close(_) => UpstreamMessage::Close(None),
     }
+}
+
+fn frame_json(message: &ClientMessage) -> Option<Value> {
+    let bytes = match message {
+        ClientMessage::Text(t) => t.as_bytes(),
+        ClientMessage::Binary(b) => b.as_ref(),
+        _ => return None,
+    };
+    serde_json::from_slice(bytes).ok()
 }
 
 fn frame_previous_response(message: &ClientMessage) -> Option<String> {
@@ -3840,6 +3916,7 @@ mod tests {
             None,
             &mut None,
             Some("preferred"),
+            true,
         )
         .await
         .err()
@@ -4263,6 +4340,272 @@ mod tests {
         let _ = client.close(None).await;
         first.await.expect("first provider task");
         second.await.expect("second provider task");
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_rebuilds_continuation_with_restored_tool_receipts_and_model_policy() {
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let first = tokio::spawn(async move {
+            let (stream, _) = listener_a.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket.send(UpstreamMessage::Text(json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_read","call_id":"call_read","name":"read","arguments":""}}).to_string().into())).await.unwrap();
+            socket.send(UpstreamMessage::Text(json!({"type":"response.completed","response":{"id":"previous","status":"completed","output":[{"role":"assistant","content":[{"type":"output_text","text":"first answer"}]},{"type":"function_call","id":"fc_read","arguments":"{}"}]}}).to_string().into())).await.unwrap();
+            // Remain connected until the relay applies the updated account policy.
+            let _ = socket.next().await;
+        });
+        let second = tokio::spawn(async move {
+            let (stream, _) = listener_b.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(value["model"], "gpt-test");
+            assert!(value.get("previous_response_id").is_none());
+            assert_eq!(value["input"].as_array().unwrap().len(), 6);
+            assert_eq!(value["input"][0]["content"], "first task");
+            assert_eq!(value["input"][1]["content"][0]["text"], "first answer");
+            assert_eq!(value["input"][2]["name"], "read");
+            assert_eq!(value["input"][2]["call_id"], "call_read");
+            assert_eq!(value["input"][3]["content"], "interleaved message");
+            assert_eq!(value["input"][4]["call_id"], "call_read");
+            assert_eq!(value["input"][4]["output"], "late read result");
+            assert_eq!(value["input"][5]["content"], "continue");
+            socket.send(UpstreamMessage::Text(json!({"type":"response.completed","response":{"id":"next","status":"completed","output":[]}}).to_string().into())).await.unwrap();
+        });
+        let state = state_with_group(vec![
+            provider("a", Some(format!("ws://{addr_a}/v1/responses"))),
+            provider("b", Some(format!("ws://{addr_b}/v1/responses"))),
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/responses", get(responses_websocket))
+            .with_state(state.clone());
+        let relay = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut client, _) = connect_async(format!("ws://{address}/v1/responses"))
+            .await
+            .unwrap();
+        client.send(UpstreamMessage::Text(json!({"type":"response.create","model":"gpt-test","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],"input":[{"role":"user","content":"first task"}]}).to_string().into())).await.unwrap();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            let event: Value = serde_json::from_str(&frame).unwrap();
+            if event["type"] == "response.completed" {
+                assert_eq!(event["response"]["output"][1]["name"], "read");
+                assert_eq!(event["response"]["output"][1]["call_id"], "call_read");
+                break;
+            }
+        }
+        state
+            .store
+            .update(|config| {
+                config
+                    .relay
+                    .account_protection
+                    .providers
+                    .entry("a".into())
+                    .or_default()
+                    .excluded_models
+                    .push("gpt-test".into());
+                Ok(())
+            })
+            .unwrap();
+        client.send(UpstreamMessage::Text(json!({"type":"response.create","model":"gpt-test","previous_response_id":"previous","input":[{"role":"assistant","content":"interleaved message"},{"type":"function_call_output","call_id":"call_read","output":"late read result"},{"role":"user","content":"continue"}]}).to_string().into())).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(frame.into_text().unwrap().contains("next"));
+        let _ = client.close(None).await;
+        first.await.unwrap();
+        second.await.unwrap();
+        relay.abort();
+    }
+
+    #[test]
+    fn missing_parent_cannot_be_replayed_on_a_new_connection() {
+        let mut pending = PendingWebSocketResponse::default();
+        pending.begin(ClientMessage::Text(json!({"type":"response.create","previous_response_id":"unknown","input":[{"role":"user","content":"delta only"}]}).to_string().into()));
+        assert!(!pending.can_replay());
+    }
+
+    #[tokio::test]
+    async fn websocket_returns_unreplayable_failure_without_waiting_or_switching_accounts() {
+        for (previous, error, expected_code) in [
+            (
+                Some("unknown"),
+                json!({"code":"previous_response_not_found","message":"Previous response not found","status":400}),
+                "previous_response_not_found",
+            ),
+            (
+                None,
+                json!({"code":"context_length_exceeded","message":"Maximum context length exceeded","status":400}),
+                "context_length_exceeded",
+            ),
+            (
+                None,
+                json!({"code":"payload_too_large","message":"Request payload too large","status":413}),
+                "request_too_large",
+            ),
+        ] {
+            let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first_addr = first_listener.local_addr().unwrap();
+            let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second_addr = second_listener.local_addr().unwrap();
+            let first = tokio::spawn(async move {
+                let (stream, _) = first_listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(
+                    request.get("previous_response_id").and_then(Value::as_str),
+                    previous
+                );
+                socket.send(UpstreamMessage::Text(json!({"type":"response.created","response":{"id":"failed-request","status":"in_progress"}}).to_string().into())).await.unwrap();
+                socket.send(UpstreamMessage::Text(json!({"type":"response.failed","response":{"id":"failed-request","status":"failed","error":error}}).to_string().into())).await.unwrap();
+                // Keep the socket open so only the explicit failure ends the request.
+                let _ = socket.next().await;
+            });
+            let state = state_with_group(vec![
+                provider("first", Some(format!("ws://{first_addr}/v1/responses"))),
+                provider("second", Some(format!("ws://{second_addr}/v1/responses"))),
+            ]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/v1/responses", get(responses_websocket))
+                .with_state(state);
+            let relay = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let (mut client, _) = connect_async(format!("ws://{address}/v1/responses"))
+                .await
+                .unwrap();
+            let mut request = json!({"type":"response.create","model":"gpt-test","input":"preserve the original input"});
+            if let Some(previous) = previous {
+                request["previous_response_id"] = json!(previous);
+            }
+            client
+                .send(UpstreamMessage::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(2), client.next())
+                    .await
+                    .expect("explicit failure must be delivered immediately")
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap();
+                let event: Value = serde_json::from_str(&frame).unwrap();
+                if event["type"] == "response.failed" {
+                    assert_eq!(event["response"]["error"]["code"], expected_code);
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), second_listener.accept())
+                    .await
+                    .is_err()
+            );
+            let _ = client.close(None).await;
+            first.await.unwrap();
+            relay.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_cold_reconnect_rejects_opaque_history_without_using_another_account() {
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first_listener.local_addr().unwrap();
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_addr = second_listener.local_addr().unwrap();
+        let (closed_sender, closed_receiver) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(async move {
+            let (stream, _) = first_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            socket.send(UpstreamMessage::Text(json!({"type":"response.completed","response":{"id":"first","status":"completed","output":[]}}).to_string().into())).await.unwrap();
+            socket.close(None).await.unwrap();
+            // Wait for the relay to consume the close and drop its upstream.
+            let _ = socket.next().await;
+            let _ = closed_sender.send(());
+        });
+        let state = state_with_group(vec![
+            provider("first", Some(format!("ws://{first_addr}/v1/responses"))),
+            provider("second", Some(format!("ws://{second_addr}/v1/responses"))),
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/responses", get(responses_websocket))
+            .with_state(state);
+        let relay = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut client, _) = connect_async(format!("ws://{address}/v1/responses"))
+            .await
+            .unwrap();
+        client
+            .send(UpstreamMessage::Text(
+                json!({"type":"response.create","model":"gpt-test","input":"first task"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(completed.contains("response.completed"));
+        tokio::time::timeout(Duration::from_secs(5), closed_receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        first.await.unwrap();
+
+        for opaque in [
+            json!({"type":"reasoning","encrypted_content":"original-account-ciphertext"}),
+            json!({"type":"function_call","encrypted_function_args":"original-account-arguments"}),
+            json!({"type":"item_reference","id":"original-account-item"}),
+        ] {
+            client.send(UpstreamMessage::Text(json!({"type":"response.create","model":"gpt-test","input":[{"role":"user","content":"full original history"},opaque]}).to_string().into())).await.unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            let event: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(event["type"], "response.failed");
+            assert!(event["response"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("无法安全重建完整历史"));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), second_listener.accept())
+                .await
+                .is_err()
+        );
+        let _ = client.close(None).await;
         relay.abort();
     }
 

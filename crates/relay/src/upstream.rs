@@ -60,6 +60,7 @@ pub(crate) struct UpstreamResponse {
     prefetched_body: VecDeque<Bytes>,
     opaque_event_stream: bool,
     cached_preflight: Option<Result<(), StreamPreflightError>>,
+    inline_compaction: bool,
     status: StatusCode,
     headers: HeaderMap,
     oauth_refresh_error: Option<String>,
@@ -442,7 +443,7 @@ impl UpstreamResponse {
         &mut self,
         has_fallback_candidate: bool,
     ) -> Result<(), StreamPreflightError> {
-        if has_fallback_candidate {
+        if has_fallback_candidate || self.transform != ResponseTransform::None {
             return Err(StreamPreflightError::Protocol(
                 "上游声明了 SSE，但响应不使用可识别的 SSE 帧格式".to_string(),
             ));
@@ -687,7 +688,8 @@ fn preflight_sse_block(block: &str) -> StreamPreflight {
     }
     if value
         .pointer("/choices/0/finish_reason")
-        .is_some_and(|reason| !reason.is_null())
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.is_empty())
     {
         return StreamPreflight::Terminal;
     }
@@ -864,7 +866,98 @@ struct UpstreamRequestHeaders<'a> {
     session_identity: Option<&'a str>,
 }
 
+fn inline_compaction_body(
+    provider: &ProviderConfig,
+    method: &Method,
+    uri: &Uri,
+    upstream: &str,
+    body: &Bytes,
+) -> Result<Option<(Uri, String, Bytes)>, UpstreamRequestError> {
+    if provider.kind != ProviderKind::OfficialCodex
+        || method != Method::POST
+        || uri.path().trim_end_matches('/') != "/v1/responses/compact"
+        || codex_companion_provider::chatgpt_plan::is_chatgpt_plan(provider)
+    {
+        return Ok(None);
+    }
+    // Custom endpoints retain their own standalone compact protocol.
+    let Ok(mut url) = reqwest::Url::parse(upstream) else {
+        return Ok(None);
+    };
+    if url.host_str() != Some("chatgpt.com") || url.path() != "/backend-api/codex/responses/compact"
+    {
+        return Ok(None);
+    }
+    let mut value: Value =
+        serde_json::from_slice(body).map_err(|_| "压缩请求 JSON 无效".to_string())?;
+    let items = value
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "压缩请求必须包含完整 input 数组".to_string())?;
+    items.retain(|item| item["type"] != "compaction_trigger");
+    items.push(json!({"type":"compaction_trigger"}));
+    value["stream"] = json!(false); // The existing non-stream bridge collects SSE.
+    url.set_path("/backend-api/codex/responses");
+    let rewritten = match uri.query() {
+        Some(query) => format!("/v1/responses?{query}"),
+        None => "/v1/responses".into(),
+    }
+    .parse()
+    .map_err(|_| "压缩 URI 无效".to_string())?;
+    Ok(Some((
+        rewritten,
+        url.to_string(),
+        Bytes::from(value.to_string()),
+    )))
+}
+
+fn adapt_inline_compaction(value: &mut Value) -> Result<(), String> {
+    if value["status"] != "completed"
+        || !value["output"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "compaction"
+                    && item["encrypted_content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            })
+        })
+    {
+        return Err("上游未返回已完成的压缩记录，未将普通生成当作压缩成功".into());
+    }
+    value["object"] = json!("response.compaction");
+    Ok(())
+}
+
 pub(crate) async fn send_upstream(
+    client: &reqwest::Client,
+    api_service: &ApiServiceStore,
+    request: UpstreamRequest<'_>,
+) -> Result<UpstreamResponse, UpstreamRequestError> {
+    if let Some((uri, upstream, body)) = inline_compaction_body(
+        request.provider,
+        request.method,
+        request.uri,
+        request.upstream,
+        &request.body,
+    )? {
+        let rewritten = UpstreamRequest::new(
+            request.provider,
+            request.method,
+            &uri,
+            request.headers,
+            body,
+            &upstream,
+        )
+        .with_session_mapping(request.map_session_ids);
+        let mut response = send_upstream_raw(client, api_service, rewritten).await?;
+        response.inline_compaction = true;
+        Ok(response)
+    } else {
+        send_upstream_raw(client, api_service, request).await
+    }
+}
+
+async fn send_upstream_raw(
     client: &reqwest::Client,
     api_service: &ApiServiceStore,
     request: UpstreamRequest<'_>,
@@ -1126,6 +1219,7 @@ pub(crate) async fn send_upstream(
                 prefetched_body: VecDeque::new(),
                 opaque_event_stream: false,
                 cached_preflight: None,
+                inline_compaction: false,
                 status,
                 headers: response_headers,
                 oauth_refresh_error: None,
@@ -1188,6 +1282,7 @@ pub(crate) async fn send_upstream(
                         prefetched_body: VecDeque::new(),
                         opaque_event_stream: false,
                         cached_preflight: None,
+                        inline_compaction: false,
                         status,
                         headers: response_headers,
                         oauth_refresh_error: Some(format!(
@@ -1209,6 +1304,7 @@ pub(crate) async fn send_upstream(
                 prefetched_body: VecDeque::new(),
                 opaque_event_stream: false,
                 cached_preflight: None,
+                inline_compaction: false,
                 status,
                 headers: response_headers,
                 oauth_refresh_error: None,
@@ -1246,6 +1342,7 @@ pub(crate) async fn send_upstream(
         prefetched_body: VecDeque::new(),
         opaque_event_stream: false,
         cached_preflight: None,
+        inline_compaction: false,
         status,
         headers,
         oauth_refresh_error: None,
@@ -1884,6 +1981,7 @@ pub(crate) async fn stream_response(
         tool_identity,
         chat_messages,
         cached_preflight: _,
+        inline_compaction,
     } = upstream;
     if opaque_event_stream {
         return passthrough_stream_response(
@@ -1910,7 +2008,11 @@ pub(crate) async fn stream_response(
                 if strict_plan && !sse_has_completed_event(&body) {
                     return Err("ChatGPT 套餐响应缺少 response.completed 完成事件".into());
                 }
-                terminal_response_from_sse(&body)
+                let mut value = terminal_response_from_sse(&body)?;
+                if inline_compaction {
+                    adapt_inline_compaction(&mut value)?;
+                }
+                Ok(value)
             })
             .map(|mut value| {
                 tool_identity.restore(&mut value);
@@ -2742,10 +2844,17 @@ struct ChatToolContext {
     seen_chat_names: HashSet<String>,
     chat_name_to_spec: HashMap<String, ChatToolSpec>,
     namespace_name_to_chat_name: HashMap<(String, String), String>,
+    pending_namespaces: Vec<(String, Value)>,
+    declaration_order: Vec<(Option<String>, String)>,
 }
 
 impl ChatToolContext {
+    #[cfg(test)]
     fn from_request(value: &Value) -> Self {
+        Self::from_request_with_previous(value, None)
+    }
+
+    fn from_request_with_previous(value: &Value, previous: Option<&Self>) -> Self {
         let mut context = Self::default();
         if let Some(tools) = value.get("tools").and_then(Value::as_array) {
             for tool in tools {
@@ -2756,6 +2865,51 @@ impl ChatToolContext {
         if let Some(input) = value.get("input") {
             collect_tool_search_output_tools(input, &mut context);
         }
+        if let Some(previous) = previous {
+            for tool in &previous.chat_tools {
+                let Some(spec) = tool
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| previous.lookup(name))
+                else {
+                    continue;
+                };
+                if let Some(namespace) = spec.namespace.as_ref() {
+                    let mut original = tool.clone();
+                    original["function"]["name"] = json!(spec.name);
+                    context.add_namespace_tool(&json!({
+                        "name":namespace, "tools":[original]
+                    }));
+                } else {
+                    context.add_chat_tool(spec.name.clone(), spec.clone(), tool.clone());
+                }
+            }
+        }
+        // Reserve all top-level declarations before allocating namespace names.
+        // Sorting makes colliding namespace aliases stable across catalog order.
+        let mut pending = std::mem::take(&mut context.pending_namespaces);
+        pending.sort_by_key(|(namespace, tool)| (namespace.clone(), response_tool_name(tool)));
+        for (namespace, tool) in pending {
+            context.add_function_tool(&tool, Some(&namespace));
+        }
+        let positions = context
+            .declaration_order
+            .iter()
+            .enumerate()
+            .map(|(index, (namespace, name))| {
+                (
+                    context.chat_name_for_response_function(name, namespace.as_deref()),
+                    index,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        context.chat_tools.sort_by_key(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .and_then(|name| positions.get(name))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
         context
     }
 
@@ -2833,19 +2987,6 @@ impl ChatToolContext {
         context
     }
 
-    fn merge_missing_from(&mut self, previous: &Self) {
-        for chat_tool in &previous.chat_tools {
-            let Some(chat_name) = chat_tool.pointer("/function/name").and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let Some(spec) = previous.lookup(chat_name).cloned() else {
-                continue;
-            };
-            self.add_chat_tool(chat_name.to_string(), spec, chat_tool.clone());
-        }
-    }
-
     fn lookup(&self, chat_name: &str) -> Option<&ChatToolSpec> {
         self.chat_name_to_spec.get(chat_name)
     }
@@ -2864,6 +3005,10 @@ impl ChatToolContext {
         if chat_name.trim().is_empty() || !self.seen_chat_names.insert(chat_name.clone()) {
             return;
         }
+        let identity = (spec.namespace.clone(), spec.name.clone());
+        if !self.declaration_order.contains(&identity) {
+            self.declaration_order.push(identity);
+        }
         if let Some(namespace) = spec.namespace.as_ref() {
             self.namespace_name_to_chat_name
                 .insert((namespace.clone(), spec.name.clone()), chat_name.clone());
@@ -2876,9 +3021,24 @@ impl ChatToolContext {
         let Some(name) = response_tool_name(tool) else {
             return;
         };
-        let chat_name = namespace
+        if namespace.is_some_and(|namespace| {
+            self.namespace_name_to_chat_name
+                .contains_key(&(namespace.to_owned(), name.clone()))
+        }) {
+            return;
+        }
+        let mut chat_name = namespace
             .map(|namespace| flatten_namespace_tool_name(namespace, &name))
             .unwrap_or_else(|| name.clone());
+        if let Some(namespace) = namespace {
+            let identity = json!([namespace, name]).to_string();
+            let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
+            let mut attempt = 0u32;
+            while self.seen_chat_names.contains(&chat_name) {
+                chat_name = format!("ns_{}_{attempt}", &digest[..40]);
+                attempt += 1;
+            }
+        }
         let Some(chat_tool) = response_function_tool_to_chat_tool(tool, &chat_name) else {
             return;
         };
@@ -2976,7 +3136,14 @@ impl ChatToolContext {
         };
         for child in children {
             if child.get("type").and_then(Value::as_str) == Some("function") {
-                self.add_function_tool(child, Some(namespace));
+                if let Some(name) = response_tool_name(child) {
+                    let identity = (Some(namespace.to_owned()), name);
+                    if !self.declaration_order.contains(&identity) {
+                        self.declaration_order.push(identity);
+                    }
+                }
+                self.pending_namespaces
+                    .push((namespace.to_owned(), child.clone()));
             }
         }
     }
@@ -3129,17 +3296,17 @@ fn responses_body_to_chat_completions_with_store(
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return (body, ChatToolContext::default(), Vec::new());
     };
-    let mut tool_context = ChatToolContext::from_request(&value);
     let Some(object) = value.as_object() else {
-        return (body, tool_context, Vec::new());
+        return (body, ChatToolContext::default(), Vec::new());
     };
     let previous = object
         .get("previous_response_id")
         .and_then(Value::as_str)
         .and_then(|response_id| load_chat_history(provider_id, response_id, persistent));
-    if let Some(previous) = previous.as_ref() {
-        tool_context.merge_missing_from(&previous.tool_context);
-    }
+    let tool_context = ChatToolContext::from_request_with_previous(
+        &value,
+        previous.as_ref().map(|entry| &entry.tool_context),
+    );
 
     let mut output = serde_json::Map::new();
     copy_json_field(object, &mut output, "model");
@@ -3209,6 +3376,25 @@ fn responses_body_to_chat_completions_with_store(
         .as_ref()
         .map(|entry| entry.messages.clone())
         .unwrap_or_default();
+    if let Some(previous) = previous.as_ref() {
+        for message in &mut messages {
+            for call in message
+                .get_mut("tool_calls")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let spec = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| previous.tool_context.lookup(name));
+                if let Some(spec) = spec.filter(|spec| spec.namespace.is_some()) {
+                    call["function"]["name"] = json!(tool_context
+                        .chat_name_for_response_function(&spec.name, spec.namespace.as_deref(),));
+                }
+            }
+        }
+    }
     if messages.is_empty() {
         if let Some(instructions) = object.get("instructions").and_then(value_text) {
             if !instructions.is_empty() {
@@ -3217,6 +3403,10 @@ fn responses_body_to_chat_completions_with_store(
         }
     }
     append_response_input_messages(object.get("input"), &mut messages, &tool_context);
+    // Compaction may leave an image-only turn as an empty text placeholder.
+    // Preserve assistant/tool messages and all nonempty user content verbatim.
+    messages
+        .retain(|message| !(message["role"] == "user" && message["content"].as_str() == Some("")));
     if messages.is_empty() {
         messages.push(json!({ "role": "user", "content": "" }));
     }
@@ -3958,6 +4148,9 @@ fn remove_null_schema_required(schema: &mut Value) {
     if object.get("required").is_some_and(Value::is_null) {
         object.remove("required");
     }
+    if object.get("encrypted") == Some(&Value::Bool(true)) {
+        object.remove("encrypted");
+    }
     // Traverse schema locations only; defaults/examples may contain literal data
     // named `required` and must be preserved.
     for key in [
@@ -4118,7 +4311,7 @@ fn chat_json_to_responses_json(value: Value, tool_context: &ChatToolContext) -> 
     let mut output = Vec::new();
     if !text.is_empty() {
         output.push(json!({
-            "id": "msg_codex_companion",
+            "id": message_id_from_response_id(&response_id),
             "type": "message",
             "status": "completed",
             "role": "assistant",
@@ -4142,7 +4335,9 @@ fn chat_json_to_responses_json(value: Value, tool_context: &ChatToolContext) -> 
                 }),
         );
     }
-    json!({
+    let reasoning_only =
+        output.is_empty() && message.is_some_and(|v| response_message_reasoning_text(v).is_some());
+    let mut response = json!({
         "id": response_id,
         "object": "response",
         "created_at": created_at,
@@ -4150,7 +4345,21 @@ fn chat_json_to_responses_json(value: Value, tool_context: &ChatToolContext) -> 
         "model": model,
         "output": output,
         "usage": usage
-    })
+    });
+    if reasoning_only {
+        if choice
+            .and_then(|v| v.get("finish_reason"))
+            .and_then(Value::as_str)
+            == Some("length")
+        {
+            response["status"] = json!("incomplete");
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        } else {
+            response["status"] = json!("failed");
+            response["error"] = json!({"code":"upstream_empty_response","message":"上游仅返回推理，没有最终回答或工具调用"});
+        }
+    }
+    response
 }
 
 fn store_non_stream_chat_history(
@@ -4376,6 +4585,8 @@ struct ChatSseTransformState {
     started: bool,
     completed: bool,
     saw_terminal_signal: bool,
+    saw_reasoning: bool,
+    finish_reason: Option<String>,
     first_response_recorded: bool,
     started_at: Instant,
     latest_usage: Value,
@@ -4422,6 +4633,8 @@ impl ChatSseTransformState {
             started: false,
             completed: false,
             saw_terminal_signal: false,
+            saw_reasoning: false,
+            finish_reason: None,
             first_response_recorded: false,
             started_at: Instant::now(),
             latest_usage: Value::Null,
@@ -4530,13 +4743,19 @@ impl ChatSseTransformState {
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|choices| choices.first());
-        if choice
+        if let Some(reason) = choice
             .and_then(|choice| choice.get("finish_reason"))
-            .is_some_and(|reason| !reason.is_null())
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
         {
             self.saw_terminal_signal = true;
+            self.finish_reason = Some(reason.to_owned());
         }
         if let Some(delta) = choice.and_then(|choice| choice.get("delta")) {
+            if response_message_reasoning_text(delta).is_some() {
+                self.saw_reasoning = true;
+                self.record_first_response();
+            }
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     self.record_first_response();
@@ -4794,6 +5013,31 @@ impl ChatSseTransformState {
         if self.completed {
             return;
         }
+        if self.saw_reasoning
+            && self.text.is_empty()
+            && self.tools.values().all(|tool| tool.name.is_empty())
+        {
+            if self.finish_reason.as_deref() == Some("length") {
+                if !self.ensure_started() {
+                    return;
+                }
+                let mut response = self.response_object("incomplete");
+                response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+                self.emit(json!({"type":"response.incomplete","response":response}));
+                self.completed = true;
+                self.stop_upstream = true;
+                if let Some((_, api_service, request_id)) = self.observer.as_ref() {
+                    let _ = api_service.record_stream_outcome(
+                        request_id,
+                        "failed",
+                        Some("max_output_tokens"),
+                    );
+                }
+            } else {
+                self.fail_incomplete_with_message("上游仅返回推理，没有最终回答或工具调用");
+            }
+            return;
+        }
         if !self.ensure_started() {
             return;
         }
@@ -5031,11 +5275,7 @@ impl ChatSseTransformState {
             } else {
                 json!([])
             },
-            "usage": if status == "completed" {
-                self.latest_usage.clone()
-            } else {
-                Value::Null
-            }
+            "usage": self.latest_usage
         })
     }
 
@@ -5063,7 +5303,7 @@ impl ChatSseTransformState {
 
     fn message_item(&self, completed: bool) -> Value {
         json!({
-            "id": "msg_codex_companion",
+            "id": message_id_from_response_id(&self.response_id),
             "type": "message",
             "status": if completed { "completed" } else { "in_progress" },
             "role": "assistant",
@@ -5078,6 +5318,13 @@ impl ChatSseTransformState {
             }
         })
     }
+}
+
+fn message_id_from_response_id(response_id: &str) -> String {
+    format!(
+        "msg_{}_0",
+        response_id.strip_prefix("resp_").unwrap_or(response_id)
+    )
 }
 
 fn response_id_from_chat_id(id: &str) -> String {
@@ -6036,6 +6283,7 @@ mod tests {
             prefetched_body: VecDeque::new(),
             opaque_event_stream: false,
             cached_preflight: None,
+            inline_compaction: false,
             oauth_refresh_error: None,
             oauth_refresh_failure: None,
             transform: ResponseTransform::None,
@@ -6205,6 +6453,107 @@ mod tests {
         assert_eq!(value["input"][3]["id"], "msg_message");
         assert_eq!(value["input"][4]["id"], "ctc_already_valid");
         assert_eq!(value["input"][5]["id"], "ctco_output");
+    }
+
+    #[test]
+    fn official_legacy_compact_uses_inline_trigger_only_for_native_backend() {
+        let provider = official_provider("https://chatgpt.com/backend-api/codex");
+        let uri: Uri = "/v1/responses/compact?client_version=0.174.0"
+            .parse()
+            .unwrap();
+        let body = Bytes::from_static(br#"{"model":"gpt-6.2-sol","input":[{"role":"user","content":"keep"},{"type":"compaction_trigger"}]}"#);
+        let (rewritten_uri, url, bytes) = inline_compaction_body(
+            &provider,
+            &Method::POST,
+            &uri,
+            "https://chatgpt.com/backend-api/codex/responses/compact?client_version=0.174.0",
+            &body,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rewritten_uri.path(), "/v1/responses");
+        assert!(url.ends_with("/responses?client_version=0.174.0"));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["input"][0]["content"], "keep");
+        assert_eq!(value["input"].as_array().unwrap().len(), 2);
+        assert_eq!(value["stream"], false);
+        for endpoint in [
+            "https://relay.example/v1/responses/compact",
+            "https://chatgpt.com/custom/compact",
+        ] {
+            assert!(
+                inline_compaction_body(&provider, &Method::POST, &uri, endpoint, &body)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut response = json!({"status":"completed","output":[{"type":"message"}]});
+        assert!(adapt_inline_compaction(&mut response).is_err());
+        response["output"] = json!([{"type":"compaction","encrypted_content":"opaque"}]);
+        adapt_inline_compaction(&mut response).unwrap();
+        assert_eq!(response["object"], "response.compaction");
+    }
+
+    #[tokio::test]
+    async fn inline_compaction_bridge_requires_a_completed_compaction_record() {
+        for body in [
+            b"<html>not an SSE response</html>".as_slice(),
+            br#"{"object":"response","status":"completed","output":[]}"#,
+        ] {
+            let source = stream::iter([Ok(Bytes::copy_from_slice(body))]);
+            let mut upstream = streaming_upstream_for_test(Box::pin(source));
+            upstream.transform = ResponseTransform::OfficialCodexStreamToResponse;
+            upstream.inline_compaction = true;
+            assert!(matches!(
+                upstream.preflight_stream_failure(false).await,
+                Err(StreamPreflightError::Protocol(_))
+            ));
+            assert!(!upstream.opaque_event_stream);
+        }
+        for (status, output, expected) in [
+            (
+                "completed",
+                json!([{"type":"compaction","encrypted_content":"opaque"}]),
+                StatusCode::OK,
+            ),
+            (
+                "completed",
+                json!([{"type":"message","content":[]}]),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "incomplete",
+                json!([{"type":"compaction","encrypted_content":"opaque"}]),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let event = json!({"type":format!("response.{status}"),"response":{
+                "id":"resp_compact","object":"response","status":status,"output":output,
+                "usage":{"input_tokens":100,"output_tokens":10}
+            }});
+            let source = stream::iter([Ok(Bytes::from(format!("data: {event}\n\n")))]);
+            let mut upstream = streaming_upstream_for_test(Box::pin(source));
+            upstream.transform = ResponseTransform::OfficialCodexStreamToResponse;
+            upstream.inline_compaction = true;
+            let dir = tempfile::tempdir().unwrap();
+            let result = stream_response(
+                ConfigStore::new(dir.path().join("config.json")),
+                "request_compact".into(),
+                "official".into(),
+                upstream,
+            )
+            .await;
+            assert_eq!(result.status(), expected);
+            if expected.is_success() {
+                let bytes = axum::body::to_bytes(result.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value["object"], "response.compaction");
+                assert_eq!(value["output"][0]["encrypted_content"], "opaque");
+                assert_eq!(value["usage"]["input_tokens"], 100);
+            }
+        }
     }
 
     #[test]
@@ -6519,6 +6868,177 @@ mod tests {
             response_transform(&provider, &Method::POST, &uri),
             ResponseTransform::None
         );
+    }
+
+    #[test]
+    fn chat_bridge_namespace_collisions_preserve_every_tool_and_history_identity() {
+        let request = json!({"tools":[
+            {"type":"namespace","name":"alpha","tools":[{"type":"function","name":"beta__run","parameters":{"type":"object"}}]},
+            {"type":"function","name":"alpha__beta__run","parameters":{"type":"object"}},
+            {"type":"namespace","name":"alpha__beta","tools":[{"type":"function","name":"run","parameters":{"type":"object"}}]}],
+            "input":[{"type":"function_call","namespace":"alpha","name":"beta__run","call_id":"c","arguments":"{}"}],
+            "tool_choice":{"type":"function","namespace":"alpha__beta","name":"run"}});
+        let (body, context, _) =
+            responses_body_to_chat_completions(Bytes::from(request.to_string()), "p", false);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let names = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains("alpha__beta__run"));
+        for (namespace, name) in [("alpha", "beta__run"), ("alpha__beta", "run")] {
+            let wire = context.chat_name_for_response_function(name, Some(namespace));
+            assert_ne!(wire, "alpha__beta__run");
+            let restored = response_tool_call_item("c", &wire, "{}", "completed", &context);
+            assert_eq!(restored["namespace"], namespace);
+            assert_eq!(restored["name"], name);
+        }
+        let mut reordered = request;
+        reordered["tools"].as_array_mut().unwrap().reverse();
+        let second = ChatToolContext::from_request(&reordered);
+        assert_eq!(
+            context.namespace_name_to_chat_name,
+            second.namespace_name_to_chat_name
+        );
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["function"]["name"],
+            context.chat_name_for_response_function("beta__run", Some("alpha"))
+        );
+        assert_eq!(
+            body["tool_choice"]["function"]["name"],
+            context.chat_name_for_response_function("run", Some("alpha__beta"))
+        );
+    }
+
+    #[test]
+    fn chat_bridge_relabels_saved_namespace_calls_when_the_catalog_grows() {
+        let namespace = json!({"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]});
+        let previous = ChatToolContext::from_request(&json!({"tools":[namespace.clone()]}));
+        store_chat_history(
+            "namespace-history-collision",
+            "resp_saved_collision",
+            ChatHistoryEntry {
+                messages: vec![
+                    json!({"role":"assistant","tool_calls":[{"id":"call_read","type":"function","function":{"name":"files__read","arguments":"{}"}}]}),
+                ],
+                tool_context: previous,
+            },
+            None,
+        );
+        let top = json!({"type":"function","name":"files__read","parameters":{"type":"object"}});
+        let (body, context, _) = responses_body_to_chat_completions(
+            Bytes::from(json!({"previous_response_id":"resp_saved_collision","tools":[top.clone()],"input":[{"type":"function_call_output","call_id":"call_read","output":"ok"}]}).to_string()),
+            "namespace-history-collision",
+            false,
+        );
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let alias = context.chat_name_for_response_function("read", Some("files"));
+        assert_ne!(alias, "files__read");
+        assert_eq!(
+            request["messages"][0]["tool_calls"][0]["function"]["name"],
+            alias
+        );
+        assert_eq!(
+            request["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+        assert_eq!(request["messages"][1]["tool_call_id"], "call_read");
+        assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+
+        let previous_top = ChatToolContext::from_request(&json!({"tools":[top]}));
+        let reverse = ChatToolContext::from_request_with_previous(
+            &json!({"tools":[namespace]}),
+            Some(&previous_top),
+        );
+        assert_eq!(
+            reverse.lookup("files__read").unwrap().kind,
+            ChatToolKind::Function
+        );
+        assert_ne!(
+            reverse.chat_name_for_response_function("read", Some("files")),
+            "files__read"
+        );
+    }
+
+    #[test]
+    fn chat_bridge_drops_compaction_empty_user_but_keeps_history_and_schema_data() {
+        let request = json!({"input":[{"role":"user","content":"task"},{"role":"user","content":[{"type":"input_text","text":""}]},
+            {"role":"developer","content":"<command_sessions>running</command_sessions>"}],
+            "tools":[{"type":"function","name":"read","parameters":{"type":"object","encrypted":true,"properties":{"encrypted":{"type":"boolean"},"x":{"type":"string","encrypted":true,"default":{"encrypted":true},"examples":[{"encrypted":true}]}}}}]});
+        let (body, _, _) =
+            responses_body_to_chat_completions(Bytes::from(request.to_string()), "p", false);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(body["messages"][0]["content"], "task");
+        assert_eq!(
+            body["messages"][1]["content"],
+            "<command_sessions>running</command_sessions>"
+        );
+        let schema = &body["tools"][0]["function"]["parameters"];
+        assert!(schema.get("encrypted").is_none());
+        assert!(schema["properties"]["x"].get("encrypted").is_none());
+        assert_eq!(schema["properties"]["encrypted"]["type"], "boolean");
+        assert_eq!(schema["properties"]["x"]["default"]["encrypted"], true);
+        assert_eq!(schema["properties"]["x"]["examples"][0]["encrypted"], true);
+    }
+
+    #[test]
+    fn reasoning_only_chat_turns_report_failure_or_incomplete_with_usage() {
+        assert!(matches!(
+            preflight_sse_block(r#"data: {"choices":[{"delta":{},"finish_reason":""}]}"#),
+            StreamPreflight::Continue
+        ));
+        for (finish, status, event) in [
+            ("length", "incomplete", "response.incomplete"),
+            ("stop", "failed", "response.failed"),
+        ] {
+            let response = chat_json_to_responses_json(
+                json!({"id":"chatcmpl_r","choices":[{"message":{"content":null,"reasoning_content":"thinking"},"finish_reason":finish}],"usage":{"completion_tokens":9}}),
+                &ChatToolContext::default(),
+            );
+            assert_eq!(response["status"], status);
+            assert_eq!(response["usage"]["output_tokens"], 9);
+            let mut state = ChatSseTransformState::default();
+            state.push_chunk(format!("data: {}\n\n",json!({"id":"chatcmpl_r","choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":finish}],"usage":{"completion_tokens":9}})).as_bytes());
+            state.finish_stream();
+            let events = state
+                .pending
+                .iter()
+                .map(|b| serde_json::from_slice::<Value>(&b[6..b.len() - 2]).unwrap())
+                .collect::<Vec<_>>();
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["type"], event);
+            assert_eq!(terminal["response"]["usage"]["output_tokens"], 9);
+            assert!(!events.iter().any(|v| v["type"] == "response.completed"));
+        }
+        let mut state = ChatSseTransformState::default();
+        state.push_chunk(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"\"}]}\n\n");
+        assert!(!state.saw_terminal_signal);
+        state.finish_stream();
+        assert!(state
+            .pending
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains("response.failed")));
+    }
+
+    #[test]
+    fn converted_message_ids_are_stable_unique_and_use_message_prefix() {
+        let first = chat_json_to_responses_json(
+            json!({"id":"chatcmpl_a","choices":[{"message":{"content":"a"}}]}),
+            &ChatToolContext::default(),
+        );
+        let second = chat_json_to_responses_json(
+            json!({"id":"resp_b","choices":[{"message":{"content":"b"}}]}),
+            &ChatToolContext::default(),
+        );
+        assert_eq!(first["output"][0]["id"], "msg_chatcmpl_a_0");
+        assert_eq!(second["output"][0]["id"], "msg_b_0");
+        let mut state = ChatSseTransformState::default();
+        state.response_id = "resp_b".into();
+        assert_eq!(state.message_item(true)["id"], second["output"][0]["id"]);
     }
 
     #[test]
